@@ -366,7 +366,8 @@ VsOut VSMain(uint vid : SV_VertexID, uint instance : SV_InstanceID)
     // over the coat or a fold of the hem passed the same test, and as the coat swayed its strands popped in and out: flicker
     // along the trims and the hem in daylight (measured, swaying coat at 3 m: fur pixels over 10% off the mean of their
     // neighbouring frames 2.9% -> 0.15%, the same as without the game's light).
-    bool underItself = UseSceneDepth != 0 && SurfaceLight.SampleLevel(LinearClamp, root.xy / ViewportSize, 0).y > 0.5;
+    // SurfaceLight (t11, s0) is bound only with the game's light: without it the slot held whatever the game left there.
+    bool underItself = HasSceneColor != 0 && UseSceneDepth != 0 && SurfaceLight.SampleLevel(LinearClamp, root.xy / ViewportSize, 0).y > 0.5;
     if (HideBuried != 0 && UseSceneDepth != 0 && !underItself && all(root.xy >= 0) && all(root.xy < ViewportSize) && aboveRoot > OwnSurface && aboveRoot < 0.05 * LengthScale
         && tipClip.w > 0 && all(tipPx >= 0) && all(tipPx < ViewportSize) && aboveTipRoot > OwnSurface && aboveTipRoot < 0.05 * LengthScale)
         o.pos = 0;
