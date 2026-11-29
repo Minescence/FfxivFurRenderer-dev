@@ -610,7 +610,6 @@ float3 SceneLit(float3 color, float2 at, float depth, float gain, float brightes
     static const float SurfaceSamples = 32; // pixels a SurfaceLight texel must hold for full trust (the fallback below); 16 still left a third of those flashes, 32 a ninth
     float luma = 0, count = 0; // the light: luminance x gain, as SurfaceLight holds it
     float2 tinted = 0; // luma x LightTint, so the brighter taps decide the hue
-    float nearTrust = 1; // how far the light around a seen root can be trusted (SurfaceSamples)
     [branch] if (UseSceneDepth == 0) // no SurfaceLight without scene depth: point taps, any surface no brighter than the item
     {
         [unroll] for (int k = 0; k < 5; k++)
@@ -630,11 +629,15 @@ float3 SceneLit(float3 color, float2 at, float depth, float gain, float brightes
         // with the root's depth, so away from the camera, where 4 px are centimetres, a tilted stretch (the hem seen from above)
         // kept one or two of them, a different one or two every frame as the coat swayed: the hem flickered in daylight
         // (measured: light multiplier 0.07 <-> 0.19 between frames). SurfaceLight compares each pixel with the mesh's own depth
-        // there and averages all of them. Where it holds only a sliver (a silhouette), the strand-length level fills in.
+        // there and averages all of them.
         // The square shrinks with distance to a third of a strand's length on screen (8 px up close, at least 2): a fixed 8 px
         // spanned half a trim's width at 12 m, which took its shading (lit side, dark edges) and made it a flat grey band that
-        // looked wider than the same coat seen up close and shrunk (Hikari's report on 0.6.2). A smaller square holds fewer
-        // pixels, so it's trusted by the share of them on the surface instead of the count SurfaceSamples asks for.
+        // looked wider than the same coat seen up close and shrunk (Hikari's report on 0.6.2).
+        // Whatever share of the square lies on the surface is trusted in full. The strand-length level used to fill in the rest,
+        // and at a distance, where the square is 2-3 px and a trim's edge holds part of it, that washed the lit side over the
+        // shaded one: Hikari's soft diagonal light across the trims when zooming out (0.6.5 vs without the fill at 10 m, frozen:
+        // 4.4 mean difference, noise 0.6). Flicker stayed the same without it (15 m 0.43% -> 0.34%, 4 m 0.035% -> 0.051%,
+        // a 4-14 m zoom 5.23% -> 5.32% of fur pixel-frames).
         float rootPixels = 0.05 * LengthScale * Proj._22 * 0.5 * ViewportSize.y / max(viewDepth, 0.1);
         float near = log2(max(clamp(rootPixels / 3, 2, 8) * SurfaceLightSize.y / ViewportSize.y, 1));
         float4 s = SurfaceLight.SampleLevel(LinearClamp, at / ViewportSize, near);
@@ -643,7 +646,6 @@ float3 SceneLit(float3 color, float2 at, float depth, float gain, float brightes
             luma = s.x / s.y;
             tinted = s.zw / s.y;
             count = 1;
-            nearTrust = saturate(s.y * max(exp2(2 * near) / SurfaceSamples, 1));
         }
     }
     // SurfaceLight (t11) is made and bound only with scene depth: without it, only the taps. Read at any SceneSmoothing, for
@@ -671,7 +673,7 @@ float3 SceneLit(float3 color, float2 at, float depth, float gain, float brightes
             float2 overlaid = Overlaid.SampleLevel(LinearClamp, at / ViewportSize, lod);
             float reach = 0.05 * LengthScale; // a strand's length
             float hidden = overlaid.y > 0 ? overlaid.x * saturate(2 - abs(overlaid.x / overlaid.y - viewDepth) / reach) : 0;
-            float w = count > 0 ? max(lerp(SceneSmoothing, 1, saturate(hidden * 4)), 1 - nearTrust) * saturate(s.y * 20 - 1) // from the 0.05 above, not a jump
+            float w = count > 0 ? lerp(SceneSmoothing, 1, saturate(hidden * 4)) * saturate(s.y * 20 - 1) // from the 0.05 above, not a jump
                 : saturate(s.y * exp2(2 * lod) / SurfaceSamples);
             s += hidden * SurfaceLight.SampleLevel(LinearClamp, at / ViewportSize, lod + 2);
             luma = lerp(count > 0 ? luma / count : 0, s.x / s.y, w);
