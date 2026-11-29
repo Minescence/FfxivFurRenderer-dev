@@ -1,5 +1,6 @@
 using System.IO.Compression;
 using System.Text.Json;
+using Dalamud.Hooking;
 using Dalamud.Plugin;
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.System.Framework;
@@ -38,9 +39,9 @@ namespace FurRenderer;
 /// reports the mod's settings. "gameConfig": { "GraphicsRezoUpscaleType": 0 } sets game system options (FFXIV.cfg names, unsigned;
 /// null reports) until set back, like the game's settings window. "command": "/gpose" runs a text command as typed (only "/...").
 /// "time": Eorzea seconds of the day (43200 = noon) is held through the game's own override until -1 releases it (or the
-/// plugin unloads). Weather isn't here: WeatherManager.WeatherOverride moved the game's weather id and EnvManager's, but the
-/// frame stayed the same (rain and fog in Il Mheg, which has both); Weatherman patches the renderer for that. Its IPC can't
-/// set weather or time for another plugin either: only while its own override is on, and its next update writes its own back.
+/// plugin unloads). "weather": a Weather sheet id (1 = Clear Skies, 2 = Fair Skies) is held as Brio does it: the zone's weather
+/// update is hooked off and EnvManager fades to it; -1 hands it back, null reports it. WeatherManager.WeatherOverride alone
+/// moved the ids but not the frame (rain and fog in Il Mheg).
 /// "freeze": true (GPose only) freezes the GPose character's animation and the physics through Brio's IPC, for the same pose in
 /// every capture; false unfreezes both. "exitGpose": true leaves GPose ("/gpose" only enters it); unfreeze first.
 /// </summary>
@@ -54,6 +55,9 @@ internal sealed unsafe class DebugCapture
     private readonly IGameConfig gameConfig;
     private readonly IObjectTable objectTable;
     private long holdTime = -1; // Eorzea seconds of the day, -1 = the game's
+    private readonly IGameInteropProvider hooks;
+    private delegate void UpdateTerritoryWeatherDelegate(nint weatherManager);
+    private Hook<UpdateTerritoryWeatherDelegate>? weatherHook; // enabled = the game's weather update skipped (held)
     private int pollFrame;
     private int waitFrames = -1;
     private string? captureName;
@@ -80,10 +84,11 @@ internal sealed unsafe class DebugCapture
     private static readonly Newtonsoft.Json.JsonSerializerSettings Replace = new() { ObjectCreationHandling = Newtonsoft.Json.ObjectCreationHandling.Replace };
     private DateTime stuckRequest; // a request file that couldn't be deleted: not read again until it changes
 
-    public DebugCapture(IDalamudPluginInterface pi, IGameConfig gameConfig, IObjectTable objectTable, Configuration config,
-        Func<float?, float?, float?, string> setCamera, Action requestTrace)
+    public DebugCapture(IDalamudPluginInterface pi, IGameConfig gameConfig, IObjectTable objectTable, IGameInteropProvider hooks,
+        Configuration config, Func<float?, float?, float?, string> setCamera, Action requestTrace)
     {
         this.pi = pi;
+        this.hooks = hooks;
         this.gameConfig = gameConfig;
         this.objectTable = objectTable;
         directory = pi.GetPluginConfigDirectory();
@@ -202,12 +207,35 @@ internal sealed unsafe class DebugCapture
     /// <summary>Hands the time back to the game.</summary>
     public void ReleaseHolds() => Hold(-1);
 
-    /// <summary>Unload: hands the time back and frees a burst's staging textures. Call after the render thread has left OnFurDrawn.</summary>
+    /// <summary>Unload: hands the time and weather back and frees a burst's staging textures. Call after the render thread has left OnFurDrawn.</summary>
     public void Dispose()
     {
         armed = false;
         ReleaseHolds();
+        weatherHook?.Dispose();
         ReleasePending();
+    }
+
+    // Brio 0.8's way (EnvironmentService): its signature for the zone's weather update, skipped while held, and a 0.5 s fade.
+    private string Weather(int? id)
+    {
+        var pp = FFXIVClientStructs.FFXIV.Client.Graphics.Environment.EnvManager.StaticAddressPointers.ppInstance;
+        var env = pp != null ? *pp : null;
+        if (env == null) return "weather: no EnvManager";
+        if (id is { } w)
+        {
+            if (w < 0)
+            {
+                weatherHook?.Disable();
+                return $"weather {env->ActiveWeather}, the game's again";
+            }
+            try { weatherHook ??= hooks.HookFromSignature<UpdateTerritoryWeatherDelegate>("48 89 5C 24 ?? 55 56 57 48 83 EC ?? 48 8B F9 48 8D 0D", _ => { }); }
+            catch (KeyNotFoundException) { return "weather: update function not found"; } // the signature broke
+            weatherHook.Enable();
+            env->ActiveWeather = (byte)w;
+            env->TransitionTime = 0.5f;
+        }
+        return $"weather {env->ActiveWeather}{(weatherHook?.IsEnabled == true ? " (held)" : "")}";
     }
 
     /// <summary>What to save: <paramref name="config"/> itself, or a copy with each property a debug "set" changed back at its earlier value.</summary>
@@ -362,6 +390,7 @@ internal sealed unsafe class DebugCapture
                 foreach (var option in gc.EnumerateObject()) applied.Add(GameConfig(option.Name, option.Value));
             if (root.TryGetProperty("command", out var cm)) applied.Add(Command(cm.GetString()!));
             if (root.TryGetProperty("time", out var tm)) applied.Add(Hold(tm.GetInt64()));
+            if (root.TryGetProperty("weather", out var we)) applied.Add(Weather(we.ValueKind == JsonValueKind.Null ? null : we.GetInt32()));
             if (root.TryGetProperty("freeze", out var fz)) applied.Add(Freeze(fz.GetBoolean()));
             if (root.TryGetProperty("exitGpose", out var eg) && eg.GetBoolean())
             {

@@ -173,7 +173,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
         grownCap = (config.StrandCapEnabled, config.StrandCap);
         interop = new GameInterop(log);
 #if DEV_TOOLS
-        debugCapture = pluginInterface.IsDev ? new DebugCapture(pluginInterface, gameConfig, objectTable, config, interop.SetCamera, () => traceRequested = true) : null;
+        debugCapture = pluginInterface.IsDev ? new DebugCapture(pluginInterface, gameConfig, objectTable, hooks, config, interop.SetCamera, () => traceRequested = true) : null;
 #endif
         try
         {
