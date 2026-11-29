@@ -44,6 +44,10 @@ namespace FurRenderer;
 /// moved the ids but not the frame (rain and fog in Il Mheg).
 /// "freeze": true (GPose only) freezes the GPose character's animation and the physics through Brio's IPC, for the same pose in
 /// every capture; false unfreezes both. "exitGpose": true leaves GPose ("/gpose" only enters it); unfreeze first.
+/// "spawn": n (GPose only, 1..20) spawns n frozen actors at the player's place through Brio as stand-ins for other players (with
+/// "Other players" on, their fur counts against the others' budget); leaving GPose removes them. Brio spawns them in plain gear:
+/// "dress": [202, 203] applies the GPose character's Glamourer state to those objects (the coat's mod shows only where their
+/// Penumbra collection has it).
 /// </summary>
 internal sealed unsafe class DebugCapture
 {
@@ -339,6 +343,25 @@ internal sealed unsafe class DebugCapture
         return $"freeze {on}: physics {physics}, animation {animation} (object {actor.ObjectIndex})";
     }
 
+    // n GPose actors through Brio's IPC (API V3) at the player's place, frozen: stand-ins for other players (see Dress).
+    private string Spawn(int n)
+    {
+        if (!FFXIVClientStructs.FFXIV.Client.Game.GameMain.IsInGPose()) throw new InvalidOperationException("spawn: GPose only");
+        // Brio takes its SpawnFlags enum (ulong); Dalamud converts the argument. 4 = Default (CopyPosition).
+        var spawn = pi.GetIpcSubscriber<ulong, bool, bool, Dalamud.Game.ClientState.Objects.Types.IGameObject?>("Brio.SpawnActor.V3");
+        var made = Enumerable.Range(0, Math.Clamp(n, 1, 20)).Select(_ => spawn.InvokeFunc(4, false, true)?.ObjectIndex.ToString() ?? "failed").ToList();
+        return $"spawn: objects {string.Join(", ", made)} (leaving GPose removes them)";
+    }
+
+    // The GPose character's Glamourer state (look and gear) onto these objects; mods follow each one's Penumbra collection.
+    private string Dress(IEnumerable<int> objects)
+    {
+        var (ec, state) = pi.GetIpcSubscriber<int, uint, (int, string?)>("Glamourer.GetStateBase64").InvokeFunc(201, 0);
+        if (state == null) throw new InvalidOperationException($"dress: no Glamourer state for object 201 ({ec})");
+        var apply = pi.GetIpcSubscriber<object, int, uint, ulong, int>("Glamourer.ApplyState");
+        return "dress: " + string.Join(", ", objects.Select(i => $"{i} {apply.InvokeFunc(state, i, 0, 2 | 4)}")); // Equipment | Customization; 0 = Success
+    }
+
     // Frame i of the burst: between the keyframes it falls between (the last one after the burst's last frame).
     private void MoveCamera(int i)
     {
@@ -392,6 +415,8 @@ internal sealed unsafe class DebugCapture
             if (root.TryGetProperty("time", out var tm)) applied.Add(Hold(tm.GetInt64()));
             if (root.TryGetProperty("weather", out var we)) applied.Add(Weather(we.ValueKind == JsonValueKind.Null ? null : we.GetInt32()));
             if (root.TryGetProperty("freeze", out var fz)) applied.Add(Freeze(fz.GetBoolean()));
+            if (root.TryGetProperty("spawn", out var sp)) applied.Add(Spawn(sp.GetInt32()));
+            if (root.TryGetProperty("dress", out var ds)) applied.Add(Dress(ds.EnumerateArray().Select(e => e.GetInt32()).ToList()));
             if (root.TryGetProperty("exitGpose", out var eg) && eg.GetBoolean())
             {
                 var ui = FFXIVClientStructs.FFXIV.Client.UI.UIModule.Instance();
