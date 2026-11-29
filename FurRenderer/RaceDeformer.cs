@@ -11,12 +11,17 @@ namespace FurRenderer;
 /// </summary>
 internal static class RaceDeformer
 {
+    // A body mod's human.pbd (31 races) is 2 parent steps deep at most (measured 2026-11-29); a broken file's links go round.
+    private const int MaxSteps = 8;
+
     /// <summary>Per-bone matrices for each step from <paramref name="from"/> to <paramref name="to"/>, in application order;
     /// empty when the races match, null when <paramref name="to"/> does not derive from <paramref name="from"/>.</summary>
     public static List<Dictionary<string, Matrix4x4>>? Chain(byte[] pbd, ushort from, ushort to)
     {
         var chain = new List<Dictionary<string, Matrix4x4>>();
         var count = BitConverter.ToInt32(pbd, 0);
+        // The walk was bounded by this count from the file: 0 or less never ended it, and every step allocated.
+        if (count <= 0 || 4 + (long)count * 20 > pbd.Length) return null;
         int Header(int i) => 4 + i * 12;            // u16 id, u16 link index, i32 deformer offset, f32
         int Link(int i) => 4 + count * 12 + i * 8;  // u16 parent link, first child, next sibling, header index
         for (var current = to; current != from;)
@@ -25,7 +30,7 @@ internal static class RaceDeformer
             while (h < count && BitConverter.ToUInt16(pbd, Header(h)) != current) h++;
             if (h == count) return null;
             var offset = BitConverter.ToInt32(pbd, Header(h) + 4);
-            if (offset <= 0 || chain.Count == count) return null; // more steps than races: the links of a broken file go round
+            if (offset <= 0 || chain.Count == MaxSteps) return null;
             chain.Add(ReadDeformer(pbd, offset));
             var parentLink = BitConverter.ToUInt16(pbd, Link(BitConverter.ToUInt16(pbd, Header(h) + 2)));
             if (parentLink == ushort.MaxValue) return null;
@@ -38,6 +43,8 @@ internal static class RaceDeformer
     private static Dictionary<string, Matrix4x4> ReadDeformer(byte[] pbd, int start)
     {
         var bones = BitConverter.ToInt32(pbd, start);
+        // A 2-byte name offset and a 48-byte matrix per bone: a count past the file's end allocated gigabytes before the read failed.
+        if (bones < 0 || start + 4 + (long)bones * 50 > pbd.Length) throw new InvalidDataException($"human.pbd: {bones} bones at {start}");
         var matrices = start + 4 + bones * 2 + bones * 2 % 4;
         var result = new Dictionary<string, Matrix4x4>(bones);
         var m = new float[12];
