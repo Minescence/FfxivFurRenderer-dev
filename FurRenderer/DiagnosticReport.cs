@@ -106,11 +106,14 @@ internal static unsafe class DiagnosticReport
         if (changed.Count == 0) text.AppendLine("none");
         text.AppendLine().AppendLine("[All settings]").AppendLine(settings.ToString(Formatting.Indented));
 
-        // Paths (mod files, the game folder) can hold the Windows user name.
+        // Paths (mod files, the game folder) can hold the Windows user name: as written, with '/', and JSON-escaped ("\\") in
+        // the settings sections, where a disk path in FurTexturePaths otherwise kept it.
         var profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-        return profile.Length > 3
-            ? text.ToString().Replace(profile, "%USERPROFILE%", StringComparison.OrdinalIgnoreCase).Replace(profile.Replace('\\', '/'), "%USERPROFILE%", StringComparison.OrdinalIgnoreCase)
-            : text.ToString();
+        var report = text.ToString();
+        if (profile.Length > 3)
+            foreach (var form in new[] { profile, profile.Replace('\\', '/'), profile.Replace("\\", "\\\\") })
+                report = report.Replace(form, "%USERPROFILE%", StringComparison.OrdinalIgnoreCase);
+        return report;
     }
 
     private static string Clock(long eorzeaSeconds)
