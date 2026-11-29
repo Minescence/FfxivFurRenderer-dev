@@ -47,7 +47,7 @@ namespace FurRenderer;
 /// "spawn": n (GPose only, 1..20) spawns n frozen actors at the player's place through Brio as stand-ins for other players (with
 /// "Other players" on, their fur counts against the others' budget); leaving GPose removes them. Brio spawns them in plain gear:
 /// "dress": [202, 203] applies the GPose character's Glamourer state to those objects (the coat's mod shows only where their
-/// Penumbra collection has it).
+/// Penumbra collection has it). "despawn": [202] removes those actors (a player leaving).
 /// </summary>
 internal sealed unsafe class DebugCapture
 {
@@ -417,6 +417,12 @@ internal sealed unsafe class DebugCapture
             if (root.TryGetProperty("freeze", out var fz)) applied.Add(Freeze(fz.GetBoolean()));
             if (root.TryGetProperty("spawn", out var sp)) applied.Add(Spawn(sp.GetInt32()));
             if (root.TryGetProperty("dress", out var ds)) applied.Add(Dress(ds.EnumerateArray().Select(e => e.GetInt32()).ToList()));
+            if (root.TryGetProperty("despawn", out var dsp))
+            {
+                var despawn = pi.GetIpcSubscriber<Dalamud.Game.ClientState.Objects.Types.IGameObject, bool>("Brio.DespawnActor.V3");
+                applied.Add("despawn: " + string.Join(", ", dsp.EnumerateArray().Select(e => e.GetInt32())
+                    .Select(i => $"{i} {(objectTable[i] is { } o ? despawn.InvokeFunc(o).ToString() : "none")}")));
+            }
             if (root.TryGetProperty("exitGpose", out var eg) && eg.GetBoolean())
             {
                 var ui = FFXIVClientStructs.FFXIV.Client.UI.UIModule.Instance();
