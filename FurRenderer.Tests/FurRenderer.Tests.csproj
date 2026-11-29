@@ -5,12 +5,17 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <IsPackable>false</IsPackable>
     <IsTestProject>true</IsTestProject>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
 
   <ItemGroup>
     <!-- FrameConstants only uses System.Numerics, so the plugin's Dalamud references aren't needed at runtime. Building the reference still needs them (HintPath), as the plugin's own build does. -->
     <ProjectReference Include="..\FurRenderer\FurRenderer.csproj" />
     <Content Include="..\FurRenderer\Shaders\Fur.hlsl" Link="Fur.hlsl" CopyToOutputDirectory="PreserveNewest" />
+    <!-- ShaderBindingTests compiles and reflects the shaders through Renderer, which uses TerraFX: copied here, unlike the plugin's references. -->
+    <Reference Include="TerraFX.Interop.Windows">
+      <HintPath>$(APPDATA)\XIVLauncher\addon\Hooks\dev\TerraFX.Interop.Windows.dll</HintPath>
+    </Reference>
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
     <PackageReference Include="xunit" Version="2.9.3" />
     <PackageReference Include="xunit.runner.visualstudio" Version="3.1.5">

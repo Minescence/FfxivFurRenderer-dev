@@ -169,6 +169,7 @@ internal sealed unsafe class Renderer : IDisposable
     public const int MaxBones = 256;
     public const int MaxMaterials = 4; // fur materials per item: ColorTable0..3, IndexMap0..3, DiffuseMap0..3 in Fur.hlsl
     public const int MaterialTextures = 3 * MaxMaterials;
+    internal const int StrandMatrixStride = 8 * 12 + 12; // Fur.hlsl StrandMatrix: 4 x float3, uint3 colour, 4 x float3 (last frame's)
     private const float AssetDensityFraction = 0.10f; // tools/grow_coat_fur.py AMOUNT used for the baked assets, and FurGrower's density
 
     /// <param name="code">Bytecode per entry point, from <see cref="CompileShaders"/>.</param>
@@ -445,14 +446,13 @@ internal sealed unsafe class Renderer : IDisposable
                 CreateStructured(p, asset.Skins.Length, sizeof(StrandSkin), dynamic: false, ref b.Skins, ref b.SkinsSrv);
             fixed (StrandSurface* p = asset.StrandSurfaces)
                 CreateStructured(p, asset.StrandSurfaces.Length, sizeof(StrandSurface), dynamic: false, ref b.StrandSurfaces, ref b.StrandSurfacesSrv);
-            const int matrixStride = 8 * 12 + 12; // StrandMatrix: 4 x float3, uint3 colour, 4 x float3 (last frame's)
             var matricesDesc = new D3D11_BUFFER_DESC
             {
-                ByteWidth = checked((uint)(asset.StrandCount * matrixStride)),
+                ByteWidth = checked((uint)(asset.StrandCount * StrandMatrixStride)),
                 Usage = D3D11_USAGE_DEFAULT,
                 BindFlags = (uint)(D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS),
                 MiscFlags = (uint)D3D11_RESOURCE_MISC_BUFFER_STRUCTURED,
-                StructureByteStride = matrixStride,
+                StructureByteStride = StrandMatrixStride,
             };
             fixed (ID3D11Buffer** out_ = &b.StrandMatrices) Check(device->CreateBuffer(&matricesDesc, null, out_), "CreateBuffer(strand matrices)");
             fixed (ID3D11ShaderResourceView** out_ = &b.StrandMatricesSrv)
@@ -1321,9 +1321,22 @@ internal sealed unsafe class Renderer : IDisposable
         device->Release();
     }
 
+    /// <summary>The slots <see cref="SavedState"/> saves and restores, per stage and register kind ("VS t": vertex shader SRVs):
+    /// first and end (exclusive). A binding outside them stayed bound in the game's pipeline after the fur pass.
+    /// FurRenderer.Tests reflects every entry point and checks its bindings lie inside.</summary>
+    internal static readonly Dictionary<string, (int First, int End)> SavedSlots = new()
+    {
+        ["VS t"] = (0, 33), ["PS t"] = (3, 33), ["CS t"] = (0, 36), ["CS u"] = (0, 8),
+        ["VS s"] = (0, 1), ["PS s"] = (0, 2), ["CS s"] = (1, 2),
+        ["VS b"] = (0, 1), ["PS b"] = (0, 1), ["CS b"] = (0, 1),
+    };
+
     /// <summary>Captures and restores the pipeline state this renderer touches so Dalamud/game rendering is unaffected.</summary>
     private readonly struct SavedState : IDisposable
     {
+        private static readonly (int First, int End) VsT = SavedSlots["VS t"], PsT = SavedSlots["PS t"], CsT = SavedSlots["CS t"],
+            CsU = SavedSlots["CS u"], VsS = SavedSlots["VS s"], PsS = SavedSlots["PS s"], CsS = SavedSlots["CS s"];
+
         private readonly ID3D11DeviceContext* ctx;
         private readonly ID3D11RenderTargetView*[] rtvs = new ID3D11RenderTargetView*[8]; // D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT
         private readonly ID3D11DepthStencilView* dsv;
@@ -1341,14 +1354,14 @@ internal sealed unsafe class Renderer : IDisposable
         private readonly ID3D11HullShader* hull;
         private readonly ID3D11DomainShader* domain;
         private readonly ID3D11Buffer* vsCb, psCb, csCb;
-        private readonly ID3D11ShaderResourceView*[] vsSrvs = new ID3D11ShaderResourceView*[33]; // t0..t32
-        private readonly ID3D11ShaderResourceView*[] psSrvs = new ID3D11ShaderResourceView*[30]; // t3..t32
-        private readonly ID3D11SamplerState*[] psSamplers = new ID3D11SamplerState*[2]; // s0..s1
-        private readonly ID3D11SamplerState* csSampler; // s1
-        private readonly ID3D11SamplerState* vsSampler; // s0
+        private readonly ID3D11ShaderResourceView*[] vsSrvs = new ID3D11ShaderResourceView*[VsT.End - VsT.First];
+        private readonly ID3D11ShaderResourceView*[] psSrvs = new ID3D11ShaderResourceView*[PsT.End - PsT.First];
+        private readonly ID3D11SamplerState*[] psSamplers = new ID3D11SamplerState*[PsS.End - PsS.First];
+        private readonly ID3D11SamplerState*[] csSamplers = new ID3D11SamplerState*[CsS.End - CsS.First];
+        private readonly ID3D11SamplerState*[] vsSamplers = new ID3D11SamplerState*[VsS.End - VsS.First];
         private readonly ID3D11ComputeShader* cs;
-        private readonly ID3D11ShaderResourceView*[] csSrvs = new ID3D11ShaderResourceView*[36]; // t0..t35
-        private readonly ID3D11UnorderedAccessView*[] csUavs = new ID3D11UnorderedAccessView*[8]; // u0..u7
+        private readonly ID3D11ShaderResourceView*[] csSrvs = new ID3D11ShaderResourceView*[CsT.End - CsT.First];
+        private readonly ID3D11UnorderedAccessView*[] csUavs = new ID3D11UnorderedAccessView*[CsU.End - CsU.First];
         private readonly ID3D11Buffer* indexBuffer;
         private readonly DXGI_FORMAT indexFormat;
         private readonly uint indexOffset;
@@ -1374,14 +1387,14 @@ internal sealed unsafe class Renderer : IDisposable
             ID3D11Buffer* c0; ctx->VSGetConstantBuffers(0, 1, &c0); vsCb = c0;
             ID3D11Buffer* c1; ctx->PSGetConstantBuffers(0, 1, &c1); psCb = c1;
             ID3D11Buffer* c2; ctx->CSGetConstantBuffers(0, 1, &c2); csCb = c2;
-            fixed (ID3D11ShaderResourceView** vsOut = vsSrvs) ctx->VSGetShaderResources(0, (uint)vsSrvs.Length, vsOut);
-            fixed (ID3D11ShaderResourceView** psOut = psSrvs) ctx->PSGetShaderResources(3, (uint)psSrvs.Length, psOut);
-            fixed (ID3D11SamplerState** ss = psSamplers) ctx->PSGetSamplers(0, (uint)psSamplers.Length, ss);
-            ID3D11SamplerState* css; ctx->CSGetSamplers(1, 1, &css); csSampler = css;
-            ID3D11SamplerState* vss; ctx->VSGetSamplers(0, 1, &vss); vsSampler = vss;
+            fixed (ID3D11ShaderResourceView** vsOut = vsSrvs) ctx->VSGetShaderResources((uint)VsT.First, (uint)vsSrvs.Length, vsOut);
+            fixed (ID3D11ShaderResourceView** psOut = psSrvs) ctx->PSGetShaderResources((uint)PsT.First, (uint)psSrvs.Length, psOut);
+            fixed (ID3D11SamplerState** ss = psSamplers) ctx->PSGetSamplers((uint)PsS.First, (uint)psSamplers.Length, ss);
+            fixed (ID3D11SamplerState** ss = csSamplers) ctx->CSGetSamplers((uint)CsS.First, (uint)csSamplers.Length, ss);
+            fixed (ID3D11SamplerState** ss = vsSamplers) ctx->VSGetSamplers((uint)VsS.First, (uint)vsSamplers.Length, ss);
             ID3D11ComputeShader* c; ctx->CSGetShader(&c, null, null); cs = c;
-            fixed (ID3D11ShaderResourceView** csOut = csSrvs) ctx->CSGetShaderResources(0, (uint)csSrvs.Length, csOut);
-            fixed (ID3D11UnorderedAccessView** uOut = csUavs) ctx->CSGetUnorderedAccessViews(0, (uint)csUavs.Length, uOut);
+            fixed (ID3D11ShaderResourceView** csOut = csSrvs) ctx->CSGetShaderResources((uint)CsT.First, (uint)csSrvs.Length, csOut);
+            fixed (ID3D11UnorderedAccessView** uOut = csUavs) ctx->CSGetUnorderedAccessViews((uint)CsU.First, (uint)csUavs.Length, uOut);
             ID3D11Buffer* ib; DXGI_FORMAT f; uint o; ctx->IAGetIndexBuffer(&ib, &f, &o); indexBuffer = ib; indexFormat = f; indexOffset = o;
         }
 
@@ -1405,15 +1418,16 @@ internal sealed unsafe class Renderer : IDisposable
             var c0 = vsCb; ctx->VSSetConstantBuffers(0, 1, &c0);
             var c1 = psCb; ctx->PSSetConstantBuffers(0, 1, &c1);
             var c2 = csCb; ctx->CSSetConstantBuffers(0, 1, &c2);
-            fixed (ID3D11ShaderResourceView** v = vsSrvs) ctx->VSSetShaderResources(0, (uint)vsSrvs.Length, v);
-            fixed (ID3D11ShaderResourceView** p = psSrvs) ctx->PSSetShaderResources(3, (uint)psSrvs.Length, p);
-            fixed (ID3D11SamplerState** ss = psSamplers) ctx->PSSetSamplers(0, (uint)psSamplers.Length, ss);
-            var css = csSampler; ctx->CSSetSamplers(1, 1, &css);
-            var vss = vsSampler; ctx->VSSetSamplers(0, 1, &vss);
+            fixed (ID3D11ShaderResourceView** v = vsSrvs) ctx->VSSetShaderResources((uint)VsT.First, (uint)vsSrvs.Length, v);
+            fixed (ID3D11ShaderResourceView** p = psSrvs) ctx->PSSetShaderResources((uint)PsT.First, (uint)psSrvs.Length, p);
+            fixed (ID3D11SamplerState** ss = psSamplers) ctx->PSSetSamplers((uint)PsS.First, (uint)psSamplers.Length, ss);
+            fixed (ID3D11SamplerState** ss = csSamplers) ctx->CSSetSamplers((uint)CsS.First, (uint)csSamplers.Length, ss);
+            fixed (ID3D11SamplerState** ss = vsSamplers) ctx->VSSetSamplers((uint)VsS.First, (uint)vsSamplers.Length, ss);
             ctx->CSSetShader(cs, null, 0);
-            fixed (ID3D11ShaderResourceView** c = csSrvs) ctx->CSSetShaderResources(0, (uint)csSrvs.Length, c);
-            var keepCounts = stackalloc uint[8] { uint.MaxValue, uint.MaxValue, uint.MaxValue, uint.MaxValue, uint.MaxValue, uint.MaxValue, uint.MaxValue, uint.MaxValue }; // leave append/counter UAVs' hidden counts as they were
-            fixed (ID3D11UnorderedAccessView** u = csUavs) ctx->CSSetUnorderedAccessViews(0, (uint)csUavs.Length, u, keepCounts);
+            fixed (ID3D11ShaderResourceView** c = csSrvs) ctx->CSSetShaderResources((uint)CsT.First, (uint)csSrvs.Length, c);
+            var keepCounts = stackalloc uint[csUavs.Length]; // leave append/counter UAVs' hidden counts as they were
+            new Span<uint>(keepCounts, csUavs.Length).Fill(uint.MaxValue);
+            fixed (ID3D11UnorderedAccessView** u = csUavs) ctx->CSSetUnorderedAccessViews((uint)CsU.First, (uint)csUavs.Length, u, keepCounts);
             ctx->IASetIndexBuffer(indexBuffer, indexFormat, indexOffset);
             ReleaseAll();
         }
@@ -1425,8 +1439,10 @@ internal sealed unsafe class Renderer : IDisposable
             Rel(vsCb); Rel(psCb); Rel(csCb); Rel(indexBuffer);
             for (var i = 0; i < vsSrvs.Length; i++) Rel(vsSrvs[i]);
             for (var i = 0; i < psSrvs.Length; i++) Rel(psSrvs[i]);
-            Rel(cs); Rel(csSampler); Rel(vsSampler);
+            Rel(cs);
             for (var i = 0; i < psSamplers.Length; i++) Rel(psSamplers[i]);
+            for (var i = 0; i < csSamplers.Length; i++) Rel(csSamplers[i]);
+            for (var i = 0; i < vsSamplers.Length; i++) Rel(vsSamplers[i]);
             for (var i = 0; i < csSrvs.Length; i++) Rel(csSrvs[i]);
             for (var i = 0; i < csUavs.Length; i++) Rel(csUavs[i]);
         }
