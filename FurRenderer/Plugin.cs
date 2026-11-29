@@ -63,6 +63,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
         public readonly BoneLookup Lookup = new();
         public int LastUsed; // frame
         public long LastUsedMs = Environment.TickCount64;
+        public int Strands = -1; // once grown (main thread); -1 while growing
         public bool Recolor = true; // 'Recolour undyed items' applies: the player's own items, not others' (they look as the game colours them)
         // The fur materials' live colour tables, index and diffuse maps (SRVs, laid out as FurDraw.Textures), AddRef'd so a
         // replaced one's address can't be reused while it is held: a pointer change is always a new texture. Main thread; the
@@ -200,7 +201,9 @@ public sealed unsafe class Plugin : IDalamudPlugin
 
     private string AssetDirectory => Path.Combine(pluginInterface.AssemblyLocation.DirectoryName!, "Assets");
 
-    private bool DrawAtPresent => config.BackBufferBind == 0 || setTargetHook == null;
+    // detourFailed: the SetTarget detour threw (after a patch, a moved signature it reads): logged once, then fur draws at Present.
+    private volatile bool detourFailed;
+    private bool DrawAtPresent => config.BackBufferBind == 0 || setTargetHook == null || detourFailed;
     private bool drewThisFrame;
     private bool sawDepthBind;
 
@@ -291,7 +294,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
         Interlocked.Increment(ref detoursRunning);
         try
         {
-            if (disposing) originalSetTarget?.Invoke(self, command);
+            if (disposing || detourFailed) originalSetTarget?.Invoke(self, command);
             else DrawAroundSetTarget(self, command);
         }
         finally
@@ -328,7 +331,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
         }
         catch (Exception ex)
         {
-            log.Error(ex, "SetTarget detour failed");
+            DetourFailed(ex);
         }
 
         originalSetTarget?.Invoke(self, command);
@@ -349,8 +352,17 @@ public sealed unsafe class Plugin : IDalamudPlugin
         }
         catch (Exception ex)
         {
-            log.Error(ex, "SetTarget detour failed");
+            DetourFailed(ex);
         }
+    }
+
+    // A throw here repeats on every SetTarget command, many per frame: two errors with stack traces each, and no fur.
+    private void DetourFailed(Exception ex)
+    {
+        if (detourFailed) return;
+        detourFailed = true;
+        log.Error(ex, "SetTarget detour failed; drawing the fur at Present from now on (over the UI)");
+        Diag("hook", "detour failed: " + ex.Message);
     }
 
 #if DEV_TOOLS
@@ -451,8 +463,9 @@ public sealed unsafe class Plugin : IDalamudPlugin
             var key = $"{fur.Path}|{fur.FurMaterials:X}|{fur.EnabledAttributes:X}@{(race != 0 ? race : character):X}{owner}";
             if (!items.TryGetValue(key, out var item))
             {
-                var modelRace = race != 0 ? ModelRace(fur.Path, objectIndex, race) : race;
                 int? strandCap = config.StrandCapEnabled ? config.StrandCap : null;
+                if (owner != "" && !OthersFit(Math.Min(strandCap ?? FurGrower.MaxStrands, FurGrower.MaxStrands))) continue;
+                var modelRace = race != 0 ? ModelRace(fur.Path, objectIndex, race) : race;
                 items[key] = item = StartItem(character, objectIndex, modelRace, race, Path.GetFileName(fur.Path) + owner,
                     () => FurGrower.Grow(ReadModel(fur.Path), fur.FurMaterials, fur.EnabledAttributes, strandCap));
                 item.Recolor = owner == "";
@@ -462,6 +475,19 @@ public sealed unsafe class Plugin : IDalamudPlugin
             else if (item.LastUsed == frame) continue;
             AddDraw(snap, character, item, fur.Slot, fur.FurMaterials);
         }
+    }
+
+    // Others' fur in all: with only the per-item cap, every visible character's every matching item could grow up to it (about
+    // 0.9 GB of video memory each at 4,000,000 strands). Growing items count at the cap until their size is known; at least one
+    // always may grow. shortcut: first come by object index, not nearest first; sort GetOtherHumans by distance if that matters.
+    private const long OthersStrandBudget = 8_000_000; // about 1.8 GB (~224 bytes a strand), nine coats of ~860,000
+
+    private bool OthersFit(int reserve)
+    {
+        var used = items.Values.Where(i => !i.Recolor).Sum(i => (long)(i.Strands >= 0 ? i.Strands : reserve));
+        if (used == 0 || used + reserve <= OthersStrandBudget) return true;
+        Diag("budget", $"other players' fur reached {OthersStrandBudget:N0} strands in all; more grows as others leave");
+        return false;
     }
 
     // The race a model was made for, from the name of the game path it was loaded for. Under Penumbra a model is a mod's file, and
@@ -541,6 +567,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
         {
             if (!growth.IsCompleted) { snap.Growing++; return; }
             item.Growth = null;
+            item.Strands = growth.Result?.StrandCount ?? 0;
             if (growth.Result is { } asset)
             {
                 (item.BoneNames, item.Upload) = (asset.BoneNames, Volatile.Read(ref item.Prepared) == null ? asset : null);
@@ -772,7 +799,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
         var d = Defaults;
         changed |= Check("Enabled", () => config.Enabled, v => config.Enabled = v, d.Enabled, "Turn the fur on or off.");
         changed |= Check("Other players", () => config.OtherPlayers, v => config.OtherPlayers = v, d.OtherPlayers,
-            "Also grow fur on other characters around you and on GPose actors. They only wear a fur mod on your screen when a sync plugin (Lightless, Mare, Snowcloak) applies their mods. Each coat costs about as much as your own (GPU time and ~230 MB of video memory).");
+            "Also grow fur on other characters around you and on GPose actors. They only wear a fur mod on your screen when a sync plugin (Lightless, Mare, Snowcloak) applies their mods. Each coat costs about as much as your own (GPU time and ~230 MB of video memory); their fur stops at 8,000,000 strands in all (about nine coats) and more grows as others leave.");
         if (ImGui.CollapsingHeader("Texture/Material Paths", ImGuiTreeNodeFlags.DefaultOpen))
         {
             for (int i = 0; i < config.FurTexturePaths.Count; i++)
@@ -915,12 +942,21 @@ public sealed unsafe class Plugin : IDalamudPlugin
             if (ImGui.Button("Reset all settings")) { CopyDefaults(); changed = true; }
         }
         if (changed) {
-#if DEV_TOOLS
-            pluginInterface.SavePluginConfig(debugCapture?.ForSaving(config) ?? config); // without the debug channel's overrides
-#else
-            pluginInterface.SavePluginConfig(config);
-#endif
             GenerateFurPaths();
+            // A save that throws (the file held by antivirus or a backup) ended this draw handler before End: Dalamud then shows
+            // its error window instead, and the render thread kept drawing the last snapshot (fur frozen in its old pose).
+            try
+            {
+#if DEV_TOOLS
+                pluginInterface.SavePluginConfig(debugCapture?.ForSaving(config) ?? config); // without the debug channel's overrides
+#else
+                pluginInterface.SavePluginConfig(config);
+#endif
+            }
+            catch (Exception ex) // like Fill: Dalamud's save also goes through SQLite and a safe-replace helper, each with its own exceptions
+            {
+                Diag("settings", "not saved (they apply until the plugin unloads): " + ex.Message); // once per message, not per slider step
+            }
         }
         ImGui.End();
     }
