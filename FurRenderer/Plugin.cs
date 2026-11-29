@@ -478,15 +478,18 @@ public sealed unsafe class Plugin : IDalamudPlugin
     }
 
     // Others' fur in all: with only the per-item cap, every visible character's every matching item could grow up to it (about
-    // 0.9 GB of video memory each at 4,000,000 strands). Growing items count at the cap until their size is known; at least one
-    // always may grow. shortcut: first come by object index, not nearest first; sort GetOtherHumans by distance if that matters.
+    // 0.9 GB of video memory each at 4,000,000 strands). A new item starts while the others' strands are under the budget, growing
+    // ones counted at the cap until their size is known, so the last one may pass it by an item. Also reserving the cap for the
+    // new item held others to ~5 coats at the default cap and one with the cap off (k4s.59.22).
+    // shortcut: first come by object index, not nearest first; sort GetOtherHumans by distance if that matters.
     private const long OthersStrandBudget = 8_000_000; // about 1.8 GB (~224 bytes a strand), nine coats of ~860,000
 
     private bool OthersFit(int reserve)
     {
-        var used = items.Values.Where(i => !i.Recolor).Sum(i => (long)(i.Strands >= 0 ? i.Strands : reserve));
-        if (used == 0 || used + reserve <= OthersStrandBudget) return true;
-        Diag("budget", $"other players' fur reached {OthersStrandBudget:N0} strands in all; more grows as others leave");
+        var others = items.Values.Where(i => !i.Recolor).ToList();
+        if (others.Sum(i => (long)(i.Strands >= 0 ? i.Strands : reserve)) < OthersStrandBudget) return true;
+        // While some still grow this is a wait of under a second, not the budget.
+        if (others.All(i => i.Strands >= 0)) Diag("budget", $"other players' fur reached {OthersStrandBudget:N0} strands in all; more grows as others leave");
         return false;
     }
 
