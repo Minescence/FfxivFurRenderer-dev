@@ -844,20 +844,35 @@ float MeshDepthAt(float4 pos, float2 size, int2 p)
 }
 
 // Into SurfaceLight, with VSUnder: what the game lit where its surface is the one this mesh draws (not what is in front of it).
+// SurfaceLight is smaller than the back buffer (2048x1024 at 2560x1440 and 3440x1440), so a texel spans 1-2 pixels a side: every
+// pixel under it counts, by the share of it the texel covers. One pixel per texel left 20% of the columns unread at 2560, 40% at
+// 3440 and 47% at 1920, and 29% of the rows at 1440.
 float4 PSSurfaceLight(UnderOut i) : SV_Target
 {
-    int2 p = int2(i.pos.xy * ViewportSize / SurfaceLightSize);
-    float4 s = SceneLuma.Load(int3(p, 0));
-    float depth = MeshDepthAt(i.pos, SurfaceLightSize, p);
+    float2 lo = floor(i.pos.xy) * ViewportSize / SurfaceLightSize, hi = (floor(i.pos.xy) + 1) * ViewportSize / SurfaceLightSize;
     float brightest;
     float3 albedo;
     float gain = SurfaceColor(i.material, i.uv, ddx(i.uv), ddy(i.uv), false, brightest, albedo).a;
-    if (abs(s.y - depth) > OwnSurface || BrighterThanItem(p, brightest) || OtherHue(p, albedo))
+    float3 sum = 0; // luminance and luminance x LightTint, by overlap
+    float weight = 0;
+    [unroll] for (int y = 0; y < 3; y++) // under 2 pixels a side, so at most 3 pixels
+        [unroll] for (int x = 0; x < 3; x++)
+        {
+            int2 p = int2(lo) + int2(x, y);
+            float2 overlap = saturate(min(hi, float2(p + 1)) - max(lo, float2(p)));
+            float4 s = SceneLuma.Load(int3(p, 0));
+            if (overlap.x * overlap.y <= 0 || abs(s.y - MeshDepthAt(i.pos, SurfaceLightSize, p)) > OwnSurface
+                || BrighterThanItem(p, brightest) || OtherHue(p, albedo))
+                continue;
+            sum += overlap.x * overlap.y * float3(s.x, s.x * s.zw);
+            weight += overlap.x * overlap.y;
+        }
+    if (weight <= 0)
         discard;
     // Light, not luminance: strands of another colour read it, and a pale trim's luminance at a red dye's gain lit the red fur
-    // beside it 2.7x too bright (measured).
-    float light = s.x * gain;
-    return float4(light, 1, light * s.zw);
+    // beside it 2.7x too bright (measured). Coverage stays 1 wherever the surface shows: the readers count texels, not pixels.
+    sum *= gain / weight;
+    return float4(sum.x, 1, sum.yz);
 }
 
 // Into Overlaid, with VSUnder after PSSurfaceLight: the item's surface lies under something else (a tail, hair, a hand). This
