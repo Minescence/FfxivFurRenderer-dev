@@ -594,6 +594,33 @@ bool OtherHue(int2 p, float3 albedo)
     return dot(albedo, 1) > 0 && dot(g, 1) > 0 && dot(g, albedo) < 0.97 * length(g) * length(albedo);
 }
 
+// SurfaceLight and Overlaid around back-buffer point 'at', blurred as one trilinear read at 'lod' would, but through 3x3 reads two
+// levels finer, 2.5 of their texels apart (weights 1-2-1). One read averages its texels' boxes, which sit on the screen's grid, so
+// as the coat slid past them the light read across a shadow edge rose and fell: by a median 5% and up to 29% within a texel, a
+// wave that moved with the camera (Hikari's striped shadows, worst at SceneSmoothing 1; emulated offline at 2560 and 3440 px
+// wide, lods 0.8-6.4; in game the change from one read to these was grid-locked, 11x the power on the screen's axes). The reads
+// keep it to 1.4% from lod 2.5 up (8% at 0.8, inside a level-0 texel), at the same edge width. 4 equal reads at the corners did
+// as well on edges but read the light half a texel beside the root, not at it: trims' edges changed by up to 20% (in game).
+float4 SurfaceLightAround(float2 at, float lod)
+{
+    float2 uv = at / ViewportSize, step = exp2(lod - 2) * 2.5 / (float2)SurfaceLightSize;
+    float4 sum = 0;
+    [unroll] for (int y = -1; y <= 1; y++)
+        [unroll] for (int x = -1; x <= 1; x++)
+            sum += (2 - abs(x)) * (2 - abs(y)) * SurfaceLight.SampleLevel(LinearClamp, uv + float2(x, y) * step, lod - 2);
+    return sum / 16;
+}
+
+float2 OverlaidAround(float2 at, float lod)
+{
+    float2 uv = at / ViewportSize, step = exp2(lod - 2) * 2.5 / (float2)SurfaceLightSize;
+    float2 sum = 0;
+    [unroll] for (int y = -1; y <= 1; y++)
+        [unroll] for (int x = -1; x <= 1; x++)
+            sum += (2 - abs(x)) * (2 - abs(y)) * Overlaid.SampleLevel(LinearClamp, uv + float2(x, y) * step, lod - 2);
+    return sum / 16;
+}
+
 // Scales by how brightly the game lit its coat at pixel 'at', and tints by the colour of that light (LightTint), so the fur
 // follows the scene's sun, lamps and shadows. Not the coat texture's colour; averaged over about 9 px so texture detail doesn't
 // streak along strands. 'depth' > 0: the surface is seen at 'at' (a seen root, the undercoat); 'depth' 0: no point of the
@@ -640,7 +667,7 @@ float3 SceneLit(float3 color, float2 at, float depth, float gain, float brightes
         // a 4-14 m zoom 5.23% -> 5.32% of fur pixel-frames).
         float rootPixels = 0.05 * LengthScale * Proj._22 * 0.5 * ViewportSize.y / max(viewDepth, 0.1);
         float near = log2(max(clamp(rootPixels / 3, 2, 8) * SurfaceLightSize.y / ViewportSize.y, 1));
-        float4 s = SurfaceLight.SampleLevel(LinearClamp, at / ViewportSize, near);
+        float4 s = SurfaceLightAround(at, near);
         if (s.y > 0)
         {
             luma = s.x / s.y;
@@ -655,7 +682,15 @@ float3 SceneLit(float3 color, float2 at, float depth, float gain, float brightes
         // Grown strands are up to 5 cm x LengthScale; SurfaceLight's texels are ViewportSize / SurfaceLightSize pixels.
         float strandPixels = 0.05 * LengthScale * Proj._22 * 0.5 * ViewportSize.y / max(viewDepth, 0.1);
         float lod = log2(max(max(strandPixels, 16) * SurfaceLightSize.y / ViewportSize.y, 1));
-        float4 s = SurfaceLight.SampleLevel(LinearClamp, at / ViewportSize, lod);
+        // Only a hidden surface near this root's own depth counts: legs over the lining behind the front trims are a strand
+        // length away on screen, 20-30 cm deeper, and gave the trims' shaded side leg-shaped patches of the roll's average
+        // light (Hikari's "beams of light" across the shadow, measured: 23% of the crop changed by ignoring it).
+        float2 overlaid = OverlaidAround(at, lod);
+        float reach = 0.05 * LengthScale; // a strand's length
+        float hidden = overlaid.y > 0 ? overlaid.x * saturate(2 - abs(overlaid.x / overlaid.y - viewDepth) / reach) : 0;
+        float4 s = 0;
+        [branch] if (count == 0 || SceneSmoothing > 0 || hidden > 0) // else its weight below is 0: the near square stays
+            s = SurfaceLightAround(at, lod);
         if (s.y > 0.05) // less coverage: a sliver of the item, as unsteady as the finer levels in the fallback below
         {
             // Without taps, trusted by how many of the surface's pixels the texel holds (4^lod), as the fallback's levels are;
@@ -666,16 +701,11 @@ float3 SceneLit(float3 color, float2 at, float depth, float gain, float brightes
             // of the texel hidden that way, and the level 4 x as far around fills that share by its own coverage, as the
             // fallback's levels fill each other. Not where the item just ends (a silhouette, a hem): there it took the light of
             // the whole roll, at any SceneSmoothing above 0, and collars, cuffs and hems lost their shading (measured: the
-            // whole change from 0 to 1%).
-            // Only a hidden surface near this root's own depth counts: legs over the lining behind the front trims are a strand
-            // length away on screen, 20-30 cm deeper, and gave the trims' shaded side leg-shaped patches of the roll's average
-            // light (Hikari's "beams of light" across the shadow, measured: 23% of the crop changed by ignoring it).
-            float2 overlaid = Overlaid.SampleLevel(LinearClamp, at / ViewportSize, lod);
-            float reach = 0.05 * LengthScale; // a strand's length
-            float hidden = overlaid.y > 0 ? overlaid.x * saturate(2 - abs(overlaid.x / overlaid.y - viewDepth) / reach) : 0;
+            // whole change from 0 to 1%). The hidden share is read above.
             float w = count > 0 ? lerp(SceneSmoothing, 1, saturate(hidden * 4)) * saturate(s.y * 20 - 1) // from the 0.05 above, not a jump
                 : saturate(s.y * exp2(2 * lod) / SurfaceSamples);
-            s += hidden * SurfaceLight.SampleLevel(LinearClamp, at / ViewportSize, lod + 2);
+            [branch] if (hidden > 0) // most roots: these 9 reads skipped
+                s += hidden * SurfaceLightAround(at, lod + 2);
             luma = lerp(count > 0 ? luma / count : 0, s.x / s.y, w);
             tinted = lerp(count > 0 ? tinted / count : 0, s.zw / s.y, w);
             count = count > 0 ? 1 : w;
@@ -693,7 +723,8 @@ float3 SceneLit(float3 color, float2 at, float depth, float gain, float brightes
         [unroll] for (int k = 0; k < 4; k++)
         {
             uint level = (uint)max(top - sides[k], 0);
-            float4 s = SurfaceLight.SampleLevel(LinearClamp, at / ViewportSize, level);
+            // The 8 and 1 texel levels as they are: the last is the coat-wide average, which taps clamped at the edges would skew.
+            float4 s = k < 2 ? SurfaceLightAround(at, level) : SurfaceLight.SampleLevel(LinearClamp, at / ViewportSize, level);
             float2 texel = (float2)SurfaceLightSize / max(SurfaceLightSize >> level, 1); // SurfaceLight pixels per texel side
             s *= saturate(s.y * texel.x * texel.y / SurfaceSamples);
             luma += (1 - count) * s.x;
