@@ -317,7 +317,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
             // Auto: draw just before the first UI bind (back buffer without depth) that follows the scene-depth binds. Traces
             // (2026-11-04) show binds 1 composite, 2-3 with DepthStencil, 4-5 UI; with the camera close the game draws over
             // bind 2's contents, so drawing right after bind 2 was hidden.
-            if (isBackBuffer && !DrawAtPresent && config.BackBufferBind < 0)
+            if (isBackBuffer && !DrawAtPresent) // any non-zero BackBufferBind: auto
             {
                 if (command->DepthBuffer != null) { sawDepthBind = true; depthBindsWindow++; }
                 else uiBindsWindow++;
