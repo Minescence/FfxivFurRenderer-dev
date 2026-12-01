@@ -167,6 +167,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
                 config.HueJitter = Defaults.HueJitter;
             config.Version = 14;
         }
+        if (config.BackBufferBind > 0) config.BackBufferBind = -1; // the Nth-bind draw points are gone: auto
 #if !DEV_TOOLS
         config.DebugSolid = false; // its checkbox is dev-only: one saved on by 0.5.5 would leave the fur magenta
 #endif
@@ -204,13 +205,11 @@ public sealed unsafe class Plugin : IDalamudPlugin
     // detourFailed: the SetTarget detour threw (after a patch, a moved signature it reads): logged once, then fur draws at Present.
     private volatile bool detourFailed;
     private bool DrawAtPresent => config.BackBufferBind == 0 || setTargetHook == null || detourFailed;
-    private bool drewThisFrame;
     private bool sawDepthBind;
 
     // Present runs after all of the frame's render commands: close out the per-frame bind counter and trace here.
     private void OnDraw()
     {
-        drewThisFrame = false;
         // The render thread counts its draws while this runs: read and reset at once, or a draw in between went uncounted
         // (logged as presents without fur).
         var drawn = Interlocked.Exchange(ref furDraws, 0);
@@ -256,6 +255,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
         }
         if (reloadItems) bakedAssets.Clear();
         reloadItems = false;
+        if (retiring.Count > 0) ForgetDiag(retiring);
         // Dalamud stops calling a draw handler that throws, which would freeze the fur on its last pose.
         try { Fill(snap); }
         catch (Exception ex)
@@ -344,11 +344,6 @@ public sealed unsafe class Plugin : IDalamudPlugin
 #if DEV_TOOLS
             if (trace != null) lock (diagLock) trace?.Add($"{trace.Count}: rt0 {Describe(rt, rtm)} depth {Describe(command->DepthBuffer, rtm)}{(isBackBuffer ? $"  <= back buffer bind {backBufferBinds}" : "")}");
 #endif
-            if (isBackBuffer && !DrawAtPresent && config.BackBufferBind > 0 && backBufferBinds == config.BackBufferBind && !drewThisFrame)
-            {
-                drewThisFrame = true;
-                SafeRenderFur((ID3D11Texture2D*)rt->D3D11Texture2D);
-            }
         }
         catch (Exception ex)
         {
@@ -410,6 +405,21 @@ public sealed unsafe class Plugin : IDalamudPlugin
             lastDiag[key] = message;
         }
         log.Info("[{Key}] {Message}", key, message);
+    }
+
+    // The export lists live items only: synced players' hash-named items made it grow all session. Not a name a live item still has.
+    private void ForgetDiag(List<FurItem> gone)
+    {
+        var live = items.Values.Select(i => i.Name).ToHashSet();
+        lock (diagLock)
+            foreach (var name in gone.Select(i => i.Name).Where(n => !live.Contains(n)).Distinct())
+            {
+                lastDiag.Remove("item " + name);
+                lastDiag.Remove("bones " + name);
+                // The space after the name: x.mdl#1 is a prefix of x.mdl#12.
+                foreach (var key in lastDiag.Keys.Where(k => k.StartsWith($"colour {name} ", StringComparison.Ordinal)).ToList())
+                    lastDiag.Remove(key);
+            }
     }
 
     private void Fill(FrameSnapshot snap)
@@ -666,6 +676,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
         // Distances as at the normal field of view: GPose zoom (a narrower one) makes items bigger on screen.
         if (!snap.Gpose) lodFocal = snap.Proj.M22;
         var zoom = snap.Gpose && lodFocal > 0 ? snap.Proj.M22 / lodFocal : 1f;
+        var uploaded = false;
         foreach (var (item, skin, textures, position) in snap.Items)
         {
             for (var k = 0; k < textures.Length; k++)
@@ -681,8 +692,10 @@ public sealed unsafe class Plugin : IDalamudPlugin
                         : $"{(kind == 1 ? "index" : "diffuse")} map {Renderer.Describe((ID3D11ShaderResourceView*)textures[k])}");
             }
             if (item.Buffers == null && Volatile.Read(ref item.Prepared) is { } prepared && prepared != Retired) (item.Buffers, item.Prepared) = (prepared, Retired);
-            if (item.Upload is { } asset)
+            // One a frame: items grown before the renderer existed waited here together, up to 18 ms each.
+            if (!uploaded && item.Upload is { } asset)
             {
+                uploaded = true;
                 item.Upload = null;
                 try { item.Buffers = renderer.CreateBuffers(asset); }
                 catch (InvalidOperationException ex) { Diag("item " + item.Name, "failed: " + ex.Message); }
@@ -926,10 +939,8 @@ public sealed unsafe class Plugin : IDalamudPlugin
                 "Fur is hidden behind walls, other characters and your own body. Off: fur draws over everything.");
             changed |= Slider("Root depth tolerance", () => config.DepthBiasMeters, v => config.DepthBiasMeters = v, d.DepthBiasMeters, 0f, 0.1f,
                 "Raise if fur roots flicker or vanish against the item's own surface. Too high: fur shows through things in front of it.", 1, " cm", 100f);
-            changed |= Slider("Depth scale override", () => config.DepthUvScaleOverride, v => config.DepthUvScaleOverride = v, d.DepthUvScaleOverride, 0f, 2f,
-                "Only for render-resolution mods where fur is hidden in the wrong places. 0 = automatic.");
-            changed |= SliderInt("Draw point", () => config.BackBufferBind, v => config.BackBufferBind = v, d.BackBufferBind, -1, 8,
-                "When in the game's frame the fur is drawn. -1 = automatic (under the UI). 0 = last, over the UI. Change only if fur flickers or is missing with other overlay or ReShade plugins.");
+            changed |= Check("Draw over the UI", () => config.BackBufferBind == 0, v => config.BackBufferBind = v ? 0 : -1, d.BackBufferBind == 0,
+                "Draw the fur last, over the game's UI, instead of under it. Turn on only if fur flickers or is missing with other overlay or ReShade plugins.");
             changed |= Check("Changing dither", () => config.TemporalDither, v => config.TemporalDither = v, d.TemporalDither,
                 "Change the strands' see-through pattern every frame. With 'Temporal smoothing' this averages out to softer fur; without it, it sparkles.");
 #if DEV_TOOLS

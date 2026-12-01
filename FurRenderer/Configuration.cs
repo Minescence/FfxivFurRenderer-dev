@@ -100,13 +100,10 @@ public sealed class Configuration : IPluginConfiguration
     public float SceneSmoothing { get; set; } = 0f; // off: the user preferred 0 to 0.5 by eye (2026-11-27), averaging flattened the rolls' shading
     /// <summary>
     /// Where to draw in the game's render commands: -1 = auto (just before the first back-buffer bind without depth that follows
-    /// the scene-depth binds: after the scene is composited, before nameplates/UI), N = right after the Nth back-buffer bind,
-    /// 0 = at Present (over the UI).
+    /// the scene-depth binds: after the scene is composited, before nameplates/UI), 0 = at Present (over the UI).
     /// </summary>
     public int BackBufferBind { get; set; } = -1;
     public float DepthBiasMeters { get; set; } = 0.01f;
-    /// <summary>0 = automatic (back buffer size vs depth texture size).</summary>
-    public float DepthUvScaleOverride { get; set; }
     public bool TemporalDither { get; set; }
     /// <summary>Draw strands opaque magenta, ignoring opacity, to check placement.</summary>
     public bool DebugSolid { get; set; }

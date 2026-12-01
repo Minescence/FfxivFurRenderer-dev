@@ -117,8 +117,7 @@ internal sealed unsafe class Renderer : IDisposable
     private ID3D11DepthStencilView* ownDepthDsv;
     private ID3D11ShaderResourceView* ownDepthSrv;
     // The game's scene depth as a target, for writing the fur's depth into it.
-    private ID3D11DepthStencilView* sceneDepthDsv;
-    private nint sceneDepthDsvResource;
+    private ID3D11DepthStencilView* sceneDepthDsv; // only during the depth write at the end of Draw
     private ID3D11Texture2D* furResolved;
     private ID3D11ShaderResourceView* furResolvedSrv;
     // PSTemporal's results, alternating: each frame reads the last one and writes the other. historyTime 0 = none yet.
@@ -614,7 +613,7 @@ internal sealed unsafe class Renderer : IDisposable
             SceneJitter = new Vector2(jitter.X * bbDesc.Width * 0.5f, -jitter.Y * bbDesc.Height * 0.5f), // clip space -> pixels (y down)
             SurfaceLightWidth = SurfaceLightSide(bbDesc.Width),
             SurfaceLightHeight = SurfaceLightSide(bbDesc.Height),
-            DepthUvScale = cfg.DepthUvScaleOverride > 0 ? new Vector2(cfg.DepthUvScaleOverride) : autoUv,
+            DepthUvScale = autoUv,
             LightDir = light,
             LightIntensity = cfg.LightIntensity,
             BaseColor = cfg.BaseColor, // RecolorUndyed is per item: BindMaterials
@@ -852,7 +851,11 @@ internal sealed unsafe class Renderer : IDisposable
             var meshSurfaces = item.MeshSurfacesSrv;
             ctx->VSSetShaderResources(20, 1, &meshSurfaces);
             // Undercoat first so strands depth-test against it; left out when checking strand placement.
+#if DEV_TOOLS
             if (item.MeshIndices != null && !cfg.DebugSolid)
+#else
+            if (item.MeshIndices != null)
+#endif
             {
                 ctx->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
                 ctx->IASetIndexBuffer(item.MeshIndices, DXGI_FORMAT_R32_UINT, 0);
@@ -936,11 +939,14 @@ internal sealed unsafe class Renderer : IDisposable
             var furDepth = ownDepthSrv;
             ctx->PSSetShaderResources(8, 1, &furDepth);
             ctx->Draw(3, 0);
+            ctx->OMSetRenderTargets(0, null, null);
+            Release(ref sceneDepthDsv); // a cached view kept the game's old depth texture alive after a resize
         }
         ctx->End((ID3D11Asynchronous*)statsQueries[querySlot]);
         ctx->End((ID3D11Asynchronous*)endQueries[querySlot]);
         ctx->End((ID3D11Asynchronous*)disjointQueries[querySlot]);
         queryIssued[querySlot] = true;
+#if DEV_TOOLS
         if (cfg.DebugSolid)
         {
             // Shader-independent marker: a magenta box at the top-left proves the back buffer we draw into is what gets presented.
@@ -953,6 +959,7 @@ internal sealed unsafe class Renderer : IDisposable
                 ctx1->Release();
             }
         }
+#endif
         // A view of the swap chain's buffer held past the frame would make the game's ResizeBuffers fail.
         Release(ref rtv);
     }
@@ -992,9 +999,7 @@ internal sealed unsafe class Renderer : IDisposable
         sceneDepth->GetResource(&resource);
         try
         {
-            if (sceneDepthDsv != null && sceneDepthDsvResource == (nint)resource) return true;
-            Release(ref sceneDepthDsv);
-            sceneDepthDsvResource = 0;
+            Release(ref sceneDepthDsv); // left over only if the last draw threw before releasing it
             D3D11_TEXTURE2D_DESC desc;
             ((ID3D11Texture2D*)resource)->GetDesc(&desc);
             var dsvDesc = new D3D11_DEPTH_STENCIL_VIEW_DESC
@@ -1010,9 +1015,7 @@ internal sealed unsafe class Renderer : IDisposable
             };
             if (dsvDesc.Format == DXGI_FORMAT_UNKNOWN || desc.SampleDesc.Count != 1) return false;
             fixed (ID3D11DepthStencilView** out_ = &sceneDepthDsv)
-                if (device->CreateDepthStencilView(resource, &dsvDesc, out_).FAILED) return false;
-            sceneDepthDsvResource = (nint)resource;
-            return true;
+                return device->CreateDepthStencilView(resource, &dsvDesc, out_).SUCCEEDED;
         }
         finally
         {
@@ -1034,28 +1037,18 @@ internal sealed unsafe class Renderer : IDisposable
             Width = bb.Width, Height = bb.Height, MipLevels = 1, ArraySize = 1, Format = bb.Format,
             SampleDesc = new DXGI_SAMPLE_DESC { Count = 1 }, Usage = D3D11_USAGE_DEFAULT, BindFlags = (uint)D3D11_BIND_SHADER_RESOURCE,
         };
-        fixed (ID3D11Texture2D** out_ = &sceneCopy)
-            if (device->CreateTexture2D(&desc, null, out_).FAILED) return false; // e.g. typeless back buffer format
-        fixed (ID3D11ShaderResourceView** out_ = &sceneCopySrv)
-            if (device->CreateShaderResourceView((ID3D11Resource*)sceneCopy, null, out_).FAILED) { Release(ref sceneCopy); return false; }
+        if (MakeTexture(desc, out sceneCopy, out _, out sceneCopySrv).FAILED) return false; // e.g. typeless back buffer format
         desc.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
         desc.BindFlags = (uint)(D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE);
-        bool created;
-        fixed (ID3D11Texture2D** out_ = &sceneLuma) created = device->CreateTexture2D(&desc, null, out_).SUCCEEDED;
-        if (created) fixed (ID3D11RenderTargetView** out_ = &sceneLumaRtv) created = device->CreateRenderTargetView((ID3D11Resource*)sceneLuma, null, out_).SUCCEEDED;
-        if (created) fixed (ID3D11ShaderResourceView** out_ = &sceneLumaSrv) created = device->CreateShaderResourceView((ID3D11Resource*)sceneLuma, null, out_).SUCCEEDED;
+        var created = MakeTexture(desc, out sceneLuma, out sceneLumaRtv, out sceneLumaSrv).SUCCEEDED;
         desc.Width = SurfaceLightSide(bb.Width);
         desc.Height = SurfaceLightSide(bb.Height);
         desc.MipLevels = 0;
         desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
         desc.MiscFlags = (uint)D3D11_RESOURCE_MISC_GENERATE_MIPS;
-        if (created) fixed (ID3D11Texture2D** out_ = &surfaceLight) created = device->CreateTexture2D(&desc, null, out_).SUCCEEDED;
-        if (created) fixed (ID3D11RenderTargetView** out_ = &surfaceLightRtv) created = device->CreateRenderTargetView((ID3D11Resource*)surfaceLight, null, out_).SUCCEEDED;
-        if (created) fixed (ID3D11ShaderResourceView** out_ = &surfaceLightSrv) created = device->CreateShaderResourceView((ID3D11Resource*)surfaceLight, null, out_).SUCCEEDED;
+        created = created && MakeTexture(desc, out surfaceLight, out surfaceLightRtv, out surfaceLightSrv).SUCCEEDED;
         desc.Format = DXGI_FORMAT_R16G16_FLOAT;
-        if (created) fixed (ID3D11Texture2D** out_ = &overlaid) created = device->CreateTexture2D(&desc, null, out_).SUCCEEDED;
-        if (created) fixed (ID3D11RenderTargetView** out_ = &overlaidRtv) created = device->CreateRenderTargetView((ID3D11Resource*)overlaid, null, out_).SUCCEEDED;
-        if (created) fixed (ID3D11ShaderResourceView** out_ = &overlaidSrv) created = device->CreateShaderResourceView((ID3D11Resource*)overlaid, null, out_).SUCCEEDED;
+        created = created && MakeTexture(desc, out overlaid, out overlaidRtv, out overlaidSrv).SUCCEEDED;
         if (!created) ReleaseSceneCopy();
         return created;
     }
@@ -1094,26 +1087,18 @@ internal sealed unsafe class Renderer : IDisposable
         fixed (ID3D11ShaderResourceView** out_ = &ownDepthSrv) Check(device->CreateShaderResourceView((ID3D11Resource*)ownDepth, &ownSrvDesc, out_), "CreateShaderResourceView(depth)");
         desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
         desc.BindFlags = (uint)D3D11_BIND_RENDER_TARGET;
-        fixed (ID3D11Texture2D** out_ = &furColor) Check(device->CreateTexture2D(&desc, null, out_), "CreateTexture2D(fur layer)");
-        fixed (ID3D11RenderTargetView** out_ = &furColorRtv) Check(device->CreateRenderTargetView((ID3D11Resource*)furColor, null, out_), "CreateRenderTargetView(fur layer)");
+        Check(MakeTexture(desc, out furColor, out furColorRtv, out _), "MakeTexture(fur layer)");
         desc.Format = DXGI_FORMAT_R16G16_FLOAT;
         desc.BindFlags = (uint)(D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE);
-        fixed (ID3D11Texture2D** out_ = &motion) Check(device->CreateTexture2D(&desc, null, out_), "CreateTexture2D(motion)");
-        fixed (ID3D11RenderTargetView** out_ = &motionRtv) Check(device->CreateRenderTargetView((ID3D11Resource*)motion, null, out_), "CreateRenderTargetView(motion)");
-        fixed (ID3D11ShaderResourceView** out_ = &motionSrv) Check(device->CreateShaderResourceView((ID3D11Resource*)motion, null, out_), "CreateShaderResourceView(motion)");
+        Check(MakeTexture(desc, out motion, out motionRtv, out motionSrv), "MakeTexture(motion)");
         desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
         desc.SampleDesc.Count = 1;
         desc.BindFlags = (uint)D3D11_BIND_SHADER_RESOURCE;
-        fixed (ID3D11Texture2D** out_ = &furResolved) Check(device->CreateTexture2D(&desc, null, out_), "CreateTexture2D(fur resolve)");
-        fixed (ID3D11ShaderResourceView** out_ = &furResolvedSrv) Check(device->CreateShaderResourceView((ID3D11Resource*)furResolved, null, out_), "CreateShaderResourceView(fur resolve)");
+        Check(MakeTexture(desc, out furResolved, out _, out furResolvedSrv), "MakeTexture(fur resolve)");
         desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT; // in 8 bits a 0.2 blend stops short of the frame: its steps round away within 2.5/255
         desc.BindFlags = (uint)(D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE);
-        fixed (ID3D11Texture2D** out_ = &history0) Check(device->CreateTexture2D(&desc, null, out_), "CreateTexture2D(history)");
-        fixed (ID3D11Texture2D** out_ = &history1) Check(device->CreateTexture2D(&desc, null, out_), "CreateTexture2D(history)");
-        fixed (ID3D11RenderTargetView** out_ = &historyRtv0) Check(device->CreateRenderTargetView((ID3D11Resource*)history0, null, out_), "CreateRenderTargetView(history)");
-        fixed (ID3D11RenderTargetView** out_ = &historyRtv1) Check(device->CreateRenderTargetView((ID3D11Resource*)history1, null, out_), "CreateRenderTargetView(history)");
-        fixed (ID3D11ShaderResourceView** out_ = &historySrv0) Check(device->CreateShaderResourceView((ID3D11Resource*)history0, null, out_), "CreateShaderResourceView(history)");
-        fixed (ID3D11ShaderResourceView** out_ = &historySrv1) Check(device->CreateShaderResourceView((ID3D11Resource*)history1, null, out_), "CreateShaderResourceView(history)");
+        Check(MakeTexture(desc, out history0, out historyRtv0, out historySrv0), "MakeTexture(history)");
+        Check(MakeTexture(desc, out history1, out historyRtv1, out historySrv1), "MakeTexture(history)");
         ownDepthW = bbDesc.Width;
         ownDepthH = bbDesc.Height;
     }
@@ -1159,9 +1144,7 @@ internal sealed unsafe class Renderer : IDisposable
                 SampleDesc = new DXGI_SAMPLE_DESC { Count = sampleCount }, Usage = D3D11_USAGE_DEFAULT,
                 BindFlags = (uint)(D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE),
             };
-            fixed (ID3D11Texture2D** out_ = &idTarget) Check(device->CreateTexture2D(&desc, null, out_), "CreateTexture2D(strand ids)");
-            fixed (ID3D11RenderTargetView** out_ = &idRtv) Check(device->CreateRenderTargetView((ID3D11Resource*)idTarget, null, out_), "CreateRenderTargetView(strand ids)");
-            fixed (ID3D11ShaderResourceView** out_ = &idSrv) Check(device->CreateShaderResourceView((ID3D11Resource*)idTarget, null, out_), "CreateShaderResourceView(strand ids)");
+            Check(MakeTexture(desc, out idTarget, out idRtv, out idSrv), "MakeTexture(strand ids)");
             (idW, idH, idSamples) = (bb.Width, bb.Height, sampleCount);
         }
         if (seenNow != null && seenCapacity >= strands) return;
@@ -1280,6 +1263,21 @@ internal sealed unsafe class Renderer : IDisposable
         if (hr.FAILED) throw new InvalidOperationException($"Shader compile {entry} failed: {message}");
         try { return new Span<byte>(code->GetBufferPointer(), checked((int)code->GetBufferSize())).ToArray(); }
         finally { code->Release(); }
+    }
+
+    // A texture and the views its bind flags ask for (render target, shader resource). On a failure nothing is kept and the
+    // failing call's result is returned.
+    private HRESULT MakeTexture(D3D11_TEXTURE2D_DESC desc, out ID3D11Texture2D* texture, out ID3D11RenderTargetView* rtv, out ID3D11ShaderResourceView* srv)
+    {
+        texture = null; rtv = null; srv = null;
+        HRESULT hr;
+        fixed (ID3D11Texture2D** t = &texture) hr = device->CreateTexture2D(&desc, null, t);
+        if (hr.SUCCEEDED && (desc.BindFlags & (uint)D3D11_BIND_RENDER_TARGET) != 0)
+            fixed (ID3D11RenderTargetView** v = &rtv) hr = device->CreateRenderTargetView((ID3D11Resource*)texture, null, v);
+        if (hr.SUCCEEDED && (desc.BindFlags & (uint)D3D11_BIND_SHADER_RESOURCE) != 0)
+            fixed (ID3D11ShaderResourceView** v = &srv) hr = device->CreateShaderResourceView((ID3D11Resource*)texture, null, v);
+        if (hr.FAILED) { Release(ref srv); Release(ref rtv); Release(ref texture); }
+        return hr;
     }
 
     private static void Check(HRESULT hr, string what)

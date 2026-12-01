@@ -642,7 +642,7 @@ float3 SceneLit(float3 color, float2 at, float depth, float gain, float brightes
         [unroll] for (int k = 0; k < 5; k++)
         {
             int2 p = int2(at) + taps[k];
-            if (BrighterThanItem(p, brightest))
+            if (any(p < 0) || any(p >= int2(ViewportSize)) || BrighterThanItem(p, brightest)) // off screen: Load reads black
                 continue;
             float4 s = SceneLuma.Load(int3(p, 0));
             luma += s.x * gain;

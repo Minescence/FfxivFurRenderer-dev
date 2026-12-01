@@ -146,11 +146,14 @@ internal static class FurGrower
 
         private (int, int, int) Cell(Vector3 p) => ((int)MathF.Floor(p.X / cell), (int)MathF.Floor(p.Y / cell), (int)MathF.Floor(p.Z / cell));
 
+        // Real coats hold a few border points per cell; a dense crafted mesh held millions, each scanned per strand by Nearest.
+        private const int MaxPerCell = 64;
+
         public void Add(Vector3 p)
         {
             var key = Cell(p);
             if (!cells.TryGetValue(key, out var list)) cells[key] = list = [];
-            list.Add(p);
+            if (list.Count < MaxPerCell) list.Add(p);
         }
 
         public bool Nearest(Vector3 p, float within, out Vector3 nearest, out float distance)
@@ -447,7 +450,6 @@ internal static class FurGrower
             Merge(i2, w2);
             Span<byte> bones = stackalloc byte[8];
             Span<float> weights = stackalloc float[8];
-            var total = 0f;
             for (var k = 0; k < Math.Min(merged, 8); k++)
             {
                 var largest = k;
@@ -455,14 +457,24 @@ internal static class FurGrower
                     if (mergedWeights[j] > mergedWeights[largest]) largest = j;
                 (bones[k], weights[k]) = (mergedBones[largest], mergedWeights[largest]);
                 (mergedBones[largest], mergedWeights[largest]) = (mergedBones[k], mergedWeights[k]);
-                total += weights[k];
             }
-            if (total > 0)
-                for (var k = 0; k < 8; k++) weights[k] /= total;
             return Pack(bones, weights);
         }
 
-        private static StrandSkin Pack(ReadOnlySpan<byte> bones, ReadOnlySpan<float> weights) => new()
+        // Weights normalised to sum 1 for strands and undercoat alike: the bone palette is in world space, so a smaller sum
+        // pulls the vertex toward the world origin, and sum 0 (no weight at all) puts it there; that gets the first bone.
+        private static StrandSkin Pack(ReadOnlySpan<byte> bones, Span<float> weights)
+        {
+            var total = 0f;
+            foreach (var w in weights) total += w;
+            if (total > 0)
+                for (var k = 0; k < weights.Length; k++) weights[k] /= total;
+            else
+                weights[0] = 1;
+            return PackNormalised(bones, weights);
+        }
+
+        private static StrandSkin PackNormalised(ReadOnlySpan<byte> bones, ReadOnlySpan<float> weights) => new()
         {
             Bones0 = (uint)(bones[0] | bones[1] << 8 | bones[2] << 16 | bones[3] << 24),
             Bones1 = (uint)(bones[4] | bones[5] << 8 | bones[6] << 16 | bones[7] << 24),
