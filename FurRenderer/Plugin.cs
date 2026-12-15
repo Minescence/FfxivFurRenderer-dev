@@ -27,7 +27,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
 #if DEV_TOOLS
     private readonly DebugCapture? debugCapture; // dev installs only
 #endif
-    private Renderer? renderer;
+    private volatile Renderer? renderer;
     private string? rendererError;
     // Shader bytecode, compiled on a worker thread at load so the render thread doesn't freeze for it (about 1 s).
     private readonly Task<Dictionary<string, byte[]>> shaderCode = Task.Run(() => Renderer.CompileShaders(ReadShader("Shaders.Fur.hlsl"), "Fur.hlsl"));
@@ -53,10 +53,15 @@ public sealed unsafe class Plugin : IDalamudPlugin
     private const int RetireAfterFrames = 300, RetireAfterMs = 15_000;
     private const uint SamplerIndex = 0x565F8FD8, SamplerDiffuse = 0x115306BE; // CRC32 of the shader names g_SamplerIndex, g_SamplerDiffuse
 
+    /// <summary>Where an item's strands come from: a baked asset by file name, or a model grown with these parameters; and
+    /// whether "Recolour undyed items" applies to it (FurItem.Recolor, filled in for a replay capture).</summary>
+    internal readonly record struct ItemSource(string? Asset, string? ModelPath, uint FurMaterials, uint EnabledAttributes, int? StrandCap, bool Recolor = true);
+
     /// <summary>A fur-bearing model: growing, or ready to draw.</summary>
     private sealed class FurItem
     {
         public required string Name;
+        public required ItemSource Source; // for replay captures (ReplayCapture)
         public Task<FurAsset?>? Growth;
         public Matrix4x4[]? Deform; // race deformer per bone; set by the growth task
         public string[] BoneNames = [];
@@ -102,7 +107,8 @@ public sealed unsafe class Plugin : IDalamudPlugin
     // Hook.Original throws once the hook is disposed, which took the game down on a reload with the render thread in the detour.
     private readonly DoSetTargetDelegate? originalSetTarget;
     private volatile bool disposing;
-    private int detoursRunning;
+    // The owner drops its count on unload. Once drained, even a retired growth task cannot re-enter.
+    private readonly CountdownEvent gpuUsers = new(1);
     private int backBufferBinds;
     private int furDraws;
     private readonly System.Diagnostics.Stopwatch cadenceWatch = new();
@@ -185,6 +191,9 @@ public sealed unsafe class Plugin : IDalamudPlugin
         }
         catch (Exception ex)
         {
+            setTargetHook?.Dispose();
+            setTargetHook = null;
+            detourFailed = true;
             log.Error(ex, "DoSetTargetCommand hook failed; falling back to drawing at Present");
             Diag("hook", "failed: " + ex.Message);
         }
@@ -210,23 +219,33 @@ public sealed unsafe class Plugin : IDalamudPlugin
     // Present runs after all of the frame's render commands: close out the per-frame bind counter and trace here.
     private void OnDraw()
     {
+        if (disposing || !gpuUsers.TryAddCount()) return;
+        try { DrawFrame(); }
+        finally { gpuUsers.Signal(); }
+    }
+
+    private void DrawFrame()
+    {
         // The render thread counts its draws while this runs: read and reset at once, or a draw in between went uncounted
         // (logged as presents without fur).
         var drawn = Interlocked.Exchange(ref furDraws, 0);
+        var binds = Interlocked.Exchange(ref backBufferBinds, 0);
 #if DEV_TOOLS
-        lastFrameInfo = $"frame: binds {backBufferBinds}, fur draws {drawn}, last fur target 0x{lastFurTarget:X}; {renderer?.PerfInfo}";
+        lastFrameInfo = $"frame: binds {binds}, fur draws {drawn}, last fur target 0x{lastFurTarget:X}; {renderer?.PerfInfo}";
 #endif
         presentsWindow++; furDrawsWindow += drawn; if (drawn == 0) emptyPresentsWindow++;
         if (presentsWindow == 1) cadenceWatch.Restart();
         if (presentsWindow == 300)
         {
+            var triggers = Interlocked.Exchange(ref triggersWindow, 0);
+            var depthBinds = Interlocked.Exchange(ref depthBindsWindow, 0);
+            var uiBinds = Interlocked.Exchange(ref uiBindsWindow, 0);
             // Only when frames went out without fur (that showed up as flashing).
             if (emptyPresentsWindow > 0 && config.Enabled)
                 log.Info("[cadence] {Fps:F1} presents/s; last 300 presents: {Draws} fur draws ({Triggers} triggers), {Empty} presents with none; back-buffer binds: {Depth} with depth, {Ui} without; status {Status}",
-                    299 / cadenceWatch.Elapsed.TotalSeconds, furDrawsWindow, triggersWindow, emptyPresentsWindow, depthBindsWindow, uiBindsWindow, status);
-            presentsWindow = furDrawsWindow = emptyPresentsWindow = triggersWindow = depthBindsWindow = uiBindsWindow = 0;
+                    299 / cadenceWatch.Elapsed.TotalSeconds, furDrawsWindow, triggers, emptyPresentsWindow, depthBinds, uiBinds, status);
+            presentsWindow = furDrawsWindow = emptyPresentsWindow = 0;
         }
-        backBufferBinds = 0;
 #if DEV_TOOLS
         lock (diagLock)
         {
@@ -291,7 +310,11 @@ public sealed unsafe class Plugin : IDalamudPlugin
 
     private void SetTargetDetour(ImmediateContext* self, RenderCommandSetTarget* command)
     {
-        Interlocked.Increment(ref detoursRunning);
+        if (!gpuUsers.TryAddCount())
+        {
+            originalSetTarget?.Invoke(self, command);
+            return;
+        }
         try
         {
             if (disposing || detourFailed) originalSetTarget?.Invoke(self, command);
@@ -299,7 +322,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
         }
         finally
         {
-            Interlocked.Decrement(ref detoursRunning);
+            gpuUsers.Signal();
         }
     }
 
@@ -319,12 +342,12 @@ public sealed unsafe class Plugin : IDalamudPlugin
             // bind 2's contents, so drawing right after bind 2 was hidden.
             if (isBackBuffer && !DrawAtPresent) // any non-zero BackBufferBind: auto
             {
-                if (command->DepthBuffer != null) { sawDepthBind = true; depthBindsWindow++; }
-                else uiBindsWindow++;
+                if (command->DepthBuffer != null) { sawDepthBind = true; Interlocked.Increment(ref depthBindsWindow); }
+                else Interlocked.Increment(ref uiBindsWindow);
                 if (command->DepthBuffer == null && sawDepthBind)
                 {
                     sawDepthBind = false;
-                    triggersWindow++;
+                    Interlocked.Increment(ref triggersWindow);
                     SafeRenderFur((ID3D11Texture2D*)rt->D3D11Texture2D);
                 }
             }
@@ -340,9 +363,9 @@ public sealed unsafe class Plugin : IDalamudPlugin
             var rtm = RenderTargetManager.Instance();
             var rt = command->RenderTargets[0].Value;
             var isBackBuffer = rtm != null && rt != null && rt == rtm->SwapChainBackBuffer;
-            if (isBackBuffer) backBufferBinds++;
+            var bindNumber = isBackBuffer ? Interlocked.Increment(ref backBufferBinds) : 0;
 #if DEV_TOOLS
-            if (trace != null) lock (diagLock) trace?.Add($"{trace.Count}: rt0 {Describe(rt, rtm)} depth {Describe(command->DepthBuffer, rtm)}{(isBackBuffer ? $"  <= back buffer bind {backBufferBinds}" : "")}");
+            if (trace != null) lock (diagLock) trace?.Add($"{trace.Count}: rt0 {Describe(rt, rtm)} depth {Describe(command->DepthBuffer, rtm)}{(isBackBuffer ? $"  <= back buffer bind {bindNumber}" : "")}");
 #endif
         }
         catch (Exception ex)
@@ -456,7 +479,8 @@ public sealed unsafe class Plugin : IDalamudPlugin
             if (!bakedAssets.TryGetValue(name, out var baked)) bakedAssets[name] = baked = File.Exists(Path.Combine(AssetDirectory, name));
             if (owner == "" && (items.TryGetValue(key, out var coat) || baked))
             {
-                coat ??= items[key] = StartItem(character, objectIndex, (ushort)(male ? 101 : 201), race, name, () => FurAsset.Load(Path.Combine(AssetDirectory, name)));
+                coat ??= items[key] = StartItem(character, objectIndex, (ushort)(male ? 101 : 201), race, name, new ItemSource(name, null, 0, 0, null),
+                    () => FurAsset.Load(Path.Combine(AssetDirectory, name)));
                 // Baked strands are all coloured by the worn coat's first fur material.
                 AddDraw(snap, character, coat, worn.Slot, worn.FurMaterials);
             }
@@ -474,9 +498,10 @@ public sealed unsafe class Plugin : IDalamudPlugin
             if (!items.TryGetValue(key, out var item))
             {
                 int? strandCap = config.StrandCapEnabled ? config.StrandCap : null;
-                if (owner != "" && !OthersFit(Math.Min(strandCap ?? FurGrower.MaxStrands, FurGrower.MaxStrands))) continue;
+                if (owner != "" && !OthersFit(Math.Clamp(strandCap ?? FurGrower.MaxStrands, FurGrower.MinStrandCap, FurGrower.MaxStrands))) continue;
                 var modelRace = race != 0 ? ModelRace(fur.Path, objectIndex, race) : race;
                 items[key] = item = StartItem(character, objectIndex, modelRace, race, Path.GetFileName(fur.Path) + owner,
+                    new ItemSource(null, fur.Path, fur.FurMaterials, fur.EnabledAttributes, strandCap),
                     () => FurGrower.Grow(ReadModel(fur.Path), fur.FurMaterials, fur.EnabledAttributes, strandCap));
                 item.Recolor = owner == "";
             }
@@ -531,13 +556,13 @@ public sealed unsafe class Plugin : IDalamudPlugin
             : dataManager.GetFile(path)?.Data ?? throw new FileNotFoundException("model not in the game data", path);
 
     // Growth runs off the game's threads (under a second); its deformer inputs are game state, so they are read here.
-    private FurItem StartItem(nint character, int objectIndex, ushort modelRace, ushort race, string name, Func<FurAsset?> build)
+    private FurItem StartItem(nint character, int objectIndex, ushort modelRace, ushort race, string name, ItemSource source, Func<FurAsset?> build)
     {
         var parents = modelRace != race ? interop.GetBoneParents(character) : null;
         byte[]? pbd = null;
         var pbdSource = "";
         if (parents != null) (pbd, pbdSource) = ReadPbd(objectIndex);
-        var item = new FurItem { Name = name, LastUsed = frame };
+        var item = new FurItem { Name = name, Source = source, LastUsed = frame };
         item.Growth = Task.Run(() =>
         {
             try
@@ -555,10 +580,17 @@ public sealed unsafe class Plugin : IDalamudPlugin
                 Diag("item " + name, $"{asset.StrandCount:N0} strands{thinned}, {asset.BoneNames.Length} bones; race c{modelRace:D4} -> c{race:D4}: " +
                     (parents == null ? "none needed" : pbd == null ? "human.pbd unavailable" : chain == null ? "no deformer chain" : $"{chain.Count} deformer step(s)") + $" {pbdSource}");
                 // Off the render thread: making a coat's buffers held it up to 18 ms. Last: a throw above would keep them for nothing.
-                if (renderer is { FreeThreaded: true } r)
+                if (!disposing && gpuUsers.TryAddCount())
                 {
-                    var made = r.CreateBuffers(asset);
-                    if (Interlocked.CompareExchange(ref item.Prepared, made, null) != null) made.Dispose();
+                    try
+                    {
+                        if (renderer is { FreeThreaded: true } r)
+                        {
+                            var made = r.CreateBuffers(asset);
+                            if (Interlocked.CompareExchange(ref item.Prepared, made, null) != null) made.Dispose();
+                        }
+                    }
+                    finally { gpuUsers.Signal(); }
                 }
                 return asset;
             }
@@ -670,6 +702,9 @@ public sealed unsafe class Plugin : IDalamudPlugin
         if (snap == null) { status = "waiting for first frame"; return; }
         if (snap.Skip != null) { status = snap.Skip; return; }
         var draws = new List<FurDraw>(snap.Items.Count);
+#if DEV_TOOLS
+        var drawSources = new List<ItemSource>(snap.Items.Count); // per draw, for a replay capture
+#endif
         int strands = 0, drawnStrands = 0;
         var density = Math.Clamp(config.Density, 0f, 1f);
         Matrix4x4.Invert(snap.View, out var invView);
@@ -705,9 +740,13 @@ public sealed unsafe class Plugin : IDalamudPlugin
             if (config.DistanceLod && position is { } p)
             {
                 var distance = Vector3.Distance(invView.Translation, p) / zoom;
-                if (distance > config.LodDistance) itemDensity *= Math.Max(config.LodMinDensity, MathF.Pow(config.LodDistance / distance, config.LodBias));
+                var lodDistance = Math.Max(0f, config.LodDistance);
+                if (distance > lodDistance) itemDensity *= Math.Max(config.LodMinDensity, MathF.Pow(lodDistance / distance, config.LodBias));
             }
             draws.Add(new FurDraw(buffers, skin, textures, itemDensity, config.RecolorUndyed && item.Recolor));
+#if DEV_TOOLS
+            drawSources.Add(item.Source with { Recolor = item.Recolor });
+#endif
             strands += buffers.StrandCount;
             drawnStrands += (int)(buffers.StrandCount * itemDensity);
         }
@@ -729,9 +768,26 @@ public sealed unsafe class Plugin : IDalamudPlugin
             Diag("depth", config.UseSceneDepth ? interop.DepthInfo : "disabled in settings");
             var albedo = depth != null ? interop.GetSceneAlbedo() : null; // read at the depth's pixels: without depth, texel (0, 0) for every pixel
             Diag("albedo", albedo != null ? "GBuffer 2" : depth == null ? "not used without scene depth" : "no GBuffer 2: scene light also taken from surfaces over the items");
-            renderer.Draw(context, backBuffer, depth, albedo, new Vector2(dw, dh), draws, view, proj, snap.Jitter, config.ChildCount, config);
+            var gameLight = GameInterop.KeyLightDirection();
+#if DEV_TOOLS
+            // A replay capture (debug key "replay") saves this frame's renderer inputs before the draw and the result after it.
+            ReplayCapture? replay = null;
+            if (debugCapture?.TakeReplay() is { } replayDir)
+            {
+                try { replay = ReplayCapture.Before(replayDir, context, backBuffer, depth, albedo, new Vector2(dw, dh), draws, drawSources, view, proj, snap.Jitter, config.ChildCount, renderer.FrameIndex, config); }
+                catch (Exception ex) when (ex is InvalidOperationException or NotSupportedException or IOException or UnauthorizedAccessException) { debugCapture.ReplayDone("replay failed: " + ex.Message); }
+            }
+#endif
+            renderer.Draw(context, backBuffer, depth, albedo, new Vector2(dw, dh), draws, view, proj, snap.Jitter, gameLight, config.ChildCount, config);
             Interlocked.Increment(ref furDraws);
 #if DEV_TOOLS
+            if (replay != null)
+            {
+                string result;
+                try { result = replay.After(context, backBuffer, gameLight, renderer.KeyLight, ReadModel); }
+                catch (Exception ex) when (ex is InvalidOperationException or NotSupportedException or IOException or UnauthorizedAccessException) { result = "replay failed: " + ex.Message; }
+                debugCapture!.ReplayDone(result);
+            }
             lastFurTarget = (nint)backBuffer;
             if (debugCapture != null)
             {
@@ -765,7 +821,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
         {
             return Path.IsPathRooted(resolved) ? (File.ReadAllBytes(resolved), resolved) : (dataManager.GetFile(resolved)?.Data, resolved);
         }
-        catch (IOException ex)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
         {
             log.Warning(ex, "Failed to read {Path}", resolved);
             return (dataManager.GetFile(gamePath)?.Data, gamePath + " (fallback)");
@@ -773,6 +829,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
     }
     private void GenerateFurPaths()
     {
+        config.FurTexturePaths ??= [];
         interop.SetFurTexPaths(config.FurTexturePaths
             .Where(p => !string.IsNullOrWhiteSpace(p))
             .Select(p => Encoding.UTF8.GetBytes(p.Trim().Replace('\\', '/')))
@@ -800,8 +857,15 @@ public sealed unsafe class Plugin : IDalamudPlugin
 #else
             var settings = config;
 #endif
-            ImGui.SetClipboardText(DiagnosticReport.Build(settings, Defaults, status, renderer?.PerfInfo, seen, pluginInterface, dataManager, gameConfig));
-            exportedAt = Environment.TickCount64;
+            try
+            {
+                ImGui.SetClipboardText(DiagnosticReport.Build(settings, Defaults, status, renderer?.PerfInfo, seen, pluginInterface, dataManager, gameConfig));
+                exportedAt = Environment.TickCount64;
+            }
+            catch (Exception ex)
+            {
+                log.Warning(ex, "Failed to export diagnostic report");
+            }
         }
         if (ImGui.IsItemHovered())
             ImGui.SetTooltip("Copies your settings and what the plugin sees (time of day, weather, zone, the game's graphics options, GPU,\nother plugins) to the clipboard. Paste it when you report a problem.");
@@ -955,7 +1019,8 @@ public sealed unsafe class Plugin : IDalamudPlugin
 #endif
             if (ImGui.Button("Reset all settings")) { CopyDefaults(); changed = true; }
         }
-        if (changed) {
+        if (changed)
+        {
             GenerateFurPaths();
             // A save that throws (the file held by antivirus or a backup) ended this draw handler before End: Dalamud then shows
             // its error window instead, and the render thread kept drawing the last snapshot (fur frozen in its old pose).
@@ -1062,17 +1127,34 @@ public sealed unsafe class Plugin : IDalamudPlugin
 
     public void Dispose()
     {
-        pluginInterface.UiBuilder.Draw -= OnDraw;
-        // A draw in progress on the render thread has to finish before its resources go.
         disposing = true;
-        Thread.MemoryBarrier(); // pairs with the detour's increment: either it sees disposing, or this sees its count
-        var waited = System.Diagnostics.Stopwatch.StartNew();
-        while (Volatile.Read(ref detoursRunning) > 0 && waited.ElapsedMilliseconds < 10000) Thread.Sleep(1); // the first draw compiles the shaders
+        pluginInterface.UiBuilder.Draw -= OnDraw;
+        setTargetHook?.Disable();
+        commandManager.RemoveHandler(CommandName);
 #if DEV_TOOLS
-        debugCapture?.Dispose(); // after the wait: the render thread hands it captures
+        debugCapture?.StopControls();
+#endif
+        gpuUsers.Signal();
+        if (gpuUsers.Wait(10000))
+        {
+            ReleaseResources();
+            return;
+        }
+        log.Warning("GPU work still active after 10 seconds. Deferring fur cleanup until it finishes.");
+        _ = Task.Run(() =>
+        {
+            gpuUsers.Wait();
+            ReleaseResources();
+        });
+    }
+
+    private void ReleaseResources()
+    {
+        System.Diagnostics.Debug.Assert(gpuUsers.IsSet);
+#if DEV_TOOLS
+        debugCapture?.ReleasePending();
 #endif
         setTargetHook?.Dispose();
-        commandManager.RemoveHandler(CommandName);
         foreach (var item in items.Values.Concat(retiring)) retiredItems.Enqueue(item);
         foreach (var texture in replacedTextures) releasedTextures.Enqueue(texture);
         ReleaseRetired();

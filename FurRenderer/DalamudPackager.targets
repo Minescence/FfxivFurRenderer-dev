@@ -1,13 +1,25 @@
 <Project>
+  <!-- A dirty clone would still embed HEAD's revision in the packaged assembly. -->
+  <Target Name="CheckReleaseSources" BeforeTargets="CoreCompile"
+          Condition="'$(ContinuousIntegrationBuild)' == 'true' And '$(Configuration)' == 'Release' And '$(DevToolsFlag)' != 'true'">
+    <Exec Command="git status --porcelain --untracked-files=all -- ." ConsoleToMSBuild="true">
+      <Output TaskParameter="ConsoleOutput" ItemName="_FurChanges" />
+    </Exec>
+    <Error Condition="'@(_FurChanges)' != ''" Text="Build the release from a clean clone. FurRenderer has local changes." />
+  </Target>
   <!-- The baked assets hold the mod's mesh, so they must never reach a zip: a zip is made only by a Release build from a clean clone (no DevTools.flag). -->
   <Target Name="GuardAssets" BeforeTargets="PackagePlugin" Condition="'$(DevToolsFlag)' != 'true'">
     <Error Condition="Exists('$(MSBuildProjectDirectory)\Assets') Or Exists('$(OutDir)Assets')"
            Text="An Assets folder exists in the project or the output folder, so a build without DevTools.flag could ship the mod-derived .furasset files. Build releases only from a clean clone (no FurRenderer/Assets, delete bin/ and obj/ first); for development create FurRenderer/DevTools.flag." />
   </Target>
   <Target Name="PackagePlugin" AfterTargets="Build">
+    <PropertyGroup>
+      <_MakeReleaseZip>false</_MakeReleaseZip>
+      <_MakeReleaseZip Condition="'$(Configuration)' == 'Release' And '$(DevToolsFlag)' != 'true'">true</_MakeReleaseZip>
+    </PropertyGroup>
     <DalamudPackager ProjectDir="$(ProjectDir)"
                      OutputPath="$(OutputPath)"
                      AssemblyName="$(AssemblyName)"
-                     MakeZip="$([System.String]::Equals('$(Configuration)|$(DevToolsFlag)', 'Release|'))" />
+                     MakeZip="$(_MakeReleaseZip)" />
   </Target>
 </Project>

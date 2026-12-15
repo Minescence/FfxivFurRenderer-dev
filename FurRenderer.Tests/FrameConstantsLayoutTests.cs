@@ -30,8 +30,8 @@ public class FrameConstantsLayoutTests
     // Packs the "Frame" cbuffer by HLSL rules: 4-byte scalars, a vector never straddles a 16-byte register, matrices start a register.
     private static (List<string> Fields, int Size) ParseCbuffer(string source)
     {
-        var body = Regex.Match(source, @"cbuffer\s+Frame\b[^{]*\{([^}]*)\}").Groups[1].Value;
-        body = Regex.Replace(body, @"//[^\n]*", "");
+        var stripped = Regex.Replace(source, @"//[^\n]*|/\*[\s\S]*?\*/", "");
+        var body = Regex.Match(stripped, @"cbuffer\s+Frame\b[^{]*\{([^}]*)\}").Groups[1].Value;
         var fields = new List<string>();
         var offset = 0;
         foreach (var decl in body.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))

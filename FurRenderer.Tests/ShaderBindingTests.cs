@@ -15,7 +15,7 @@ public unsafe class ShaderBindingTests
     private static readonly Type Renderer = Plugin.GetType("FurRenderer.Renderer", throwOnError: true)!;
     private static readonly Lazy<List<Binding>> Bindings = new(Reflect);
 
-    private readonly record struct Binding(string Entry, string Name, char Kind, int First, int Count, int Stride);
+    private readonly record struct Binding(string Entry, string Name, char Kind, int First, int Count, int Stride, bool Structured);
 
     // Structured buffers the C# side fills, by their name in Fur.hlsl: the element size it creates them with.
     private static readonly Dictionary<string, int> Strides = new()
@@ -45,7 +45,11 @@ public unsafe class ShaderBindingTests
     [Fact]
     public void Structured_buffers_have_the_CSharp_element_size()
     {
-        var used = Bindings.Value.Where(b => Strides.ContainsKey(b.Name)).ToList();
+        var structured = Bindings.Value.Where(b => b.Structured).ToList();
+        var unmapped = structured.Where(b => !Strides.ContainsKey(b.Name) && b.Stride != sizeof(uint))
+            .Select(b => $"{b.Entry}: {b.Name} ({b.Stride} bytes) is a structured buffer missing from Strides").ToList();
+        Assert.Empty(unmapped);
+        var used = structured.Where(b => Strides.ContainsKey(b.Name)).ToList();
         Assert.Empty(used.Where(b => b.Stride != Strides[b.Name]).Select(b => $"{b.Entry}: {b.Name} is {b.Stride} bytes in Fur.hlsl, {Strides[b.Name]} in C#"));
         Assert.Equal(Strides.Keys.Order(), used.Select(b => b.Name).Distinct().Order()); // each mapped buffer is still in the shader
     }
@@ -75,8 +79,9 @@ public unsafe class ShaderBindingTests
                         D3D_SIT_TBUFFER or D3D_SIT_TEXTURE or D3D_SIT_STRUCTURED or D3D_SIT_BYTEADDRESS => 't',
                         _ => 'u',
                     };
+                    var isStructured = bind.Type is D3D_SIT_STRUCTURED or D3D_SIT_UAV_RWSTRUCTURED;
                     // For a structured buffer the reflection reports its element size in NumSamples.
-                    bindings.Add(new Binding(entry, Marshal.PtrToStringAnsi((nint)bind.Name)!, kind, (int)bind.BindPoint, (int)bind.BindCount, (int)bind.NumSamples));
+                    bindings.Add(new Binding(entry, Marshal.PtrToStringAnsi((nint)bind.Name)!, kind, (int)bind.BindPoint, (int)bind.BindCount, (int)bind.NumSamples, isStructured));
                 }
             }
             finally

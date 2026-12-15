@@ -258,19 +258,26 @@ internal static class FurGrower
             for (var b = 0; b < boneCount; b++)
             {
                 var at = r.ReadInt32();
-                boneNames[b] = Encoding.UTF8.GetString(strings, at, Array.IndexOf(strings, (byte)0, at) - at);
+                var end = at >= 0 && at < strings.Length ? Array.IndexOf(strings, (byte)0, at) : -1;
+                if (end < 0) throw new InvalidDataException($"bone name {b} is out of range");
+                boneNames[b] = Encoding.UTF8.GetString(strings, at, end - at);
             }
             var tablesAt = (int)r.BaseStream.Position;
             var boneTables = new ushort[boneTableCount][];
             for (var t = 0; t < boneTableCount; t++)
             {
                 var header = tablesAt + t * 4;
+                if (header < 0 || header + 4 > file.Length) throw new InvalidDataException($"bone table {t} header is out of range");
                 var table = new ushort[BitConverter.ToUInt16(file, header + 2)];
+                var entriesAt = header + BitConverter.ToUInt16(file, header) * 4;
+                if (entriesAt < 0 || entriesAt + table.Length * 2 > file.Length) throw new InvalidDataException($"bone table {t} entries are out of range");
                 for (var k = 0; k < table.Length; k++)
-                    table[k] = BitConverter.ToUInt16(file, header + BitConverter.ToUInt16(file, header) * 4 + k * 2);
+                    table[k] = BitConverter.ToUInt16(file, entriesAt + k * 2);
                 boneTables[t] = table;
             }
 
+            if (firstMesh + lodMeshCount > meshes.Length || firstMesh + lodMeshCount > declarations.Length)
+                throw new InvalidDataException("LOD mesh range is out of range");
             var surface = new Surface();
             var usedBones = new Dictionary<int, byte>();
             for (var m = firstMesh; m < firstMesh + lodMeshCount; m++)
@@ -285,8 +292,16 @@ internal static class FurGrower
                 var joints = Element(declarations[m], 2);
                 var influences = Influences(weights.Type);
                 if (Influences(joints.Type) != influences) throw new InvalidDataException("skin weights and indices differ in size");
+                if (mesh.BoneTable >= boneTables.Length || boneTables[mesh.BoneTable].Length == 0)
+                    throw new InvalidDataException($"mesh {m} has no valid bone table ({mesh.BoneTable})");
                 var table = boneTables[mesh.BoneTable];
-                int At((byte Stream, byte Offset, byte Type) e, int vertex) => (int)(vertexStart + mesh.Offsets[e.Stream]) + vertex * mesh.Strides[e.Stream] + e.Offset;
+                int At((byte Stream, byte Offset, byte Type) e, int vertex)
+                {
+                    if (e.Stream >= 3) throw new InvalidDataException($"vertex stream {e.Stream} is out of range");
+                    var pos = (long)vertexStart + mesh.Offsets[e.Stream] + (long)vertex * mesh.Strides[e.Stream] + e.Offset;
+                    if (pos < 0 || pos >= file.Length) throw new InvalidDataException($"vertex {vertex} is out of range");
+                    return (int)pos;
+                }
                 var first = surface.Positions.Count;
                 if (first + mesh.Vertices > MaxVertices) throw new InvalidDataException($"fur meshes have more than {MaxVertices:N0} vertices");
                 var materialRank = (uint)BitOperations.PopCount(furMaterials & ((1u << mesh.Material) - 1));
@@ -310,6 +325,7 @@ internal static class FurGrower
                         if (weight > 0)
                         {
                             int global = table[Math.Min(file[jointsAt + k], table.Length - 1)];
+                            if (global >= boneNames.Length) throw new InvalidDataException($"bone index {global} is out of range");
                             if (!usedBones.TryGetValue(global, out bone))
                             {
                                 if (usedBones.Count == Renderer.MaxBones) throw new InvalidDataException($"fur meshes use more than {Renderer.MaxBones} bones");
@@ -323,11 +339,20 @@ internal static class FurGrower
                 }
                 void AddIndices(int offset, int count)
                 {
-                    if (surface.Triangles.Count + count > MaxIndices) throw new InvalidDataException($"fur meshes have more than {MaxIndices:N0} indices");
-                    for (var i = 0; i < count - count % 3; i++)
-                        surface.Triangles.Add(first + BitConverter.ToUInt16(file, (int)indexStart + (offset + i) * 2));
+                    if (offset < 0 || count < 0 || count > MaxIndices - surface.Triangles.Count)
+                        throw new InvalidDataException($"fur meshes have more than {MaxIndices:N0} indices");
+                    var n = count - count % 3;
+                    var endByte = (long)indexStart + ((long)offset + n) * 2;
+                    if (endByte > file.Length) throw new InvalidDataException("index range is out of range");
+                    for (var i = 0; i < n; i++)
+                    {
+                        int local = BitConverter.ToUInt16(file, (int)indexStart + (offset + i) * 2);
+                        if (local >= mesh.Vertices) throw new InvalidDataException($"vertex index {local} is out of range");
+                        surface.Triangles.Add(first + local);
+                    }
                 }
                 if (mesh.SubCount == 0) AddIndices(mesh.Start, mesh.Indices);
+                if (mesh.SubStart + mesh.SubCount > submeshes.Length) throw new InvalidDataException("submesh range is out of range");
                 for (var s = mesh.SubStart; s < mesh.SubStart + mesh.SubCount; s++)
                 {
                     var (offset, count, attributes) = submeshes[s];

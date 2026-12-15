@@ -19,6 +19,7 @@ internal static class RaceDeformer
     public static List<Dictionary<string, Matrix4x4>>? Chain(byte[] pbd, ushort from, ushort to)
     {
         var chain = new List<Dictionary<string, Matrix4x4>>();
+        if (pbd.Length < 4) return null;
         var count = BitConverter.ToInt32(pbd, 0);
         // The walk was bounded by this count from the file: 0 or less never ended it, and every step allocated.
         if (count <= 0 || 4 + (long)count * 20 > pbd.Length) return null;
@@ -30,11 +31,15 @@ internal static class RaceDeformer
             while (h < count && BitConverter.ToUInt16(pbd, Header(h)) != current) h++;
             if (h == count) return null;
             var offset = BitConverter.ToInt32(pbd, Header(h) + 4);
-            if (offset <= 0 || chain.Count == MaxSteps) return null;
+            if (offset <= 0 || offset > pbd.Length - 4 || chain.Count == MaxSteps) return null;
             chain.Add(ReadDeformer(pbd, offset));
-            var parentLink = BitConverter.ToUInt16(pbd, Link(BitConverter.ToUInt16(pbd, Header(h) + 2)));
-            if (parentLink == ushort.MaxValue) return null;
-            current = BitConverter.ToUInt16(pbd, Header(BitConverter.ToUInt16(pbd, Link(parentLink) + 6)));
+            int linkIndex = BitConverter.ToUInt16(pbd, Header(h) + 2);
+            if (linkIndex >= count) return null;
+            var parentLink = BitConverter.ToUInt16(pbd, Link(linkIndex));
+            if (parentLink == ushort.MaxValue || parentLink >= count) return null;
+            int parentHeader = BitConverter.ToUInt16(pbd, Link(parentLink) + 6);
+            if (parentHeader >= count) return null;
+            current = BitConverter.ToUInt16(pbd, Header(parentHeader));
         }
         chain.Reverse();
         return chain;
@@ -43,15 +48,18 @@ internal static class RaceDeformer
     private static Dictionary<string, Matrix4x4> ReadDeformer(byte[] pbd, int start)
     {
         var bones = BitConverter.ToInt32(pbd, start);
-        // A 2-byte name offset and a 48-byte matrix per bone: a count past the file's end allocated gigabytes before the read failed.
-        if (bones < 0 || start + 4 + (long)bones * 50 > pbd.Length) throw new InvalidDataException($"human.pbd: {bones} bones at {start}");
-        var matrices = start + 4 + bones * 2 + bones * 2 % 4;
+        var pad = (bones & 1) * 2;
+        // A 2-byte name offset, optional 2-byte alignment pad, and a 48-byte matrix per bone.
+        if (bones < 0 || start + 4L + pad + (long)bones * 50 > pbd.Length) throw new InvalidDataException($"human.pbd: {bones} bones at {start}");
+        var matrices = start + 4 + bones * 2 + pad;
         var result = new Dictionary<string, Matrix4x4>(bones);
         var m = new float[12];
         for (var i = 0; i < bones; i++)
         {
-            var nameAt = start + BitConverter.ToInt16(pbd, start + 4 + i * 2);
-            var name = Encoding.UTF8.GetString(pbd, nameAt, Array.IndexOf(pbd, (byte)0, nameAt) - nameAt);
+            var nameAt = start + BitConverter.ToUInt16(pbd, start + 4 + i * 2);
+            var nameEnd = nameAt < pbd.Length ? Array.IndexOf(pbd, (byte)0, nameAt) : -1;
+            if (nameEnd < 0) throw new InvalidDataException($"human.pbd: bone name {i} out of range");
+            var name = Encoding.UTF8.GetString(pbd, nameAt, nameEnd - nameAt);
             for (var k = 0; k < 12; k++) m[k] = BitConverter.ToSingle(pbd, matrices + (i * 12 + k) * 4);
             // Stored row-major for column vectors (x' = m0 x + m1 y + m2 z + m3); System.Numerics uses row vectors.
             result[name] = new Matrix4x4(m[0], m[4], m[8], 0, m[1], m[5], m[9], 0, m[2], m[6], m[10], 0, m[3], m[7], m[11], 1);
@@ -64,7 +72,8 @@ internal static class RaceDeformer
     public static Matrix4x4[] PerBone(IReadOnlyList<string> boneNames, List<Dictionary<string, Matrix4x4>> chain, IReadOnlyDictionary<string, string> parents)
         => boneNames.Select(name => chain.Aggregate(Matrix4x4.Identity, (acc, step) =>
         {
-            for (string? n = name; n != null; n = parents.GetValueOrDefault(n))
+            var steps = 0;
+            for (string? n = name; n != null && steps <= parents.Count; n = parents.GetValueOrDefault(n), steps++)
                 if (step.TryGetValue(n, out var m)) return acc * m;
             return acc;
         })).ToArray();

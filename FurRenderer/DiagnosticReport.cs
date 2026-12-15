@@ -113,6 +113,13 @@ internal static unsafe class DiagnosticReport
         if (profile.Length > 3)
             foreach (var form in new[] { profile, profile.Replace('\\', '/'), profile.Replace("\\", "\\\\") })
                 report = report.Replace(form, "%USERPROFILE%", StringComparison.OrdinalIgnoreCase);
+        var user = Environment.UserName;
+        if (user.Length >= 3)
+        {
+            report = report.Replace($"\\{user}\\", "\\%USERNAME%\\", StringComparison.OrdinalIgnoreCase);
+            report = report.Replace($"/{user}/", "/%USERNAME%/", StringComparison.OrdinalIgnoreCase);
+            report = report.Replace($"\\\\{user}\\\\", "\\\\%USERNAME%\\\\", StringComparison.OrdinalIgnoreCase);
+        }
         return report;
     }
 

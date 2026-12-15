@@ -278,7 +278,8 @@ float3 PointWorld(uint strand, uint i, float4x4 m, float3 rootModel, float3 root
     float d = length(v);
     if (d < 1e-6) return rootWorld;
     v.y -= Gravity * d * (i / 3.0) * 2.0;
-    return rootWorld + normalize(v) * d;
+    float vLen = length(v);
+    return rootWorld + (vLen > 1e-6 ? v / vLen : float3(0, -1, 0)) * d;
 }
 
 VsOut VSMain(uint vid : SV_VertexID, uint instance : SV_InstanceID)
@@ -302,7 +303,9 @@ VsOut VSMain(uint vid : SV_VertexID, uint instance : SV_InstanceID)
     float4x4 m = float4x4(float4(sm.r0, 0), float4(sm.r1, 0), float4(sm.r2, 0), float4(sm.r3, 1));
     float3 rootWorld = mul(float4(rootModel, 1), m).xyz;
     float3 p = PointWorld(strand, i, m, rootModel, rootWorld, lengthFactor);
-    float3 tangent = normalize(PointWorld(strand, min(i + 1, 3), m, rootModel, rootWorld, lengthFactor) - PointWorld(strand, i > 0 ? i - 1 : 0, m, rootModel, rootWorld, lengthFactor));
+    float3 seg = PointWorld(strand, min(i + 1, 3), m, rootModel, rootWorld, lengthFactor) - PointWorld(strand, i > 0 ? i - 1 : 0, m, rootModel, rootWorld, lengthFactor);
+    float segLen = length(seg);
+    float3 tangent = segLen > 1e-6 ? seg / segLen : float3(0, 1, 0);
     float3 tip = PointWorld(strand, 3, m, rootModel, rootWorld, lengthFactor) - rootWorld;
     float3 toCam = CameraPos - p;
     float dist = length(toCam);
@@ -318,7 +321,7 @@ VsOut VSMain(uint vid : SV_VertexID, uint instance : SV_InstanceID)
     float halfWidth = max(radius, 0.5 * MinPixelWidth * worldPerPixel) * min(1.0 / max(sideLen, 1e-3), 3.0);
     // Coverage stands in for the reference strands the asset doesn't hold (CoverageScale). Close up it saturates, so spend
     // the rest on width; otherwise silhouettes thin out to see-through.
-    float cover = radius / halfWidth * CoverageScale;
+    float cover = halfWidth > 0 ? radius / halfWidth * CoverageScale : 0;
     halfWidth *= max(cover, 1.0);
     // Reference material: opaque to FadeStart of the length, then a linear fade to the tip. Done as a taper, which MSAA
     // smooths; fading alpha instead went through the per-sample dither and speckled the tips.
@@ -660,7 +663,7 @@ float3 SceneLit(float3 color, float2 at, float depth, float gain, float brightes
         // The square shrinks with distance to a third of a strand's length on screen (8 px up close, at least 2): a fixed 8 px
         // spanned half a trim's width at 12 m, which took its shading (lit side, dark edges) and made it a flat grey band that
         // looked wider than the same coat seen up close and shrunk (Hikari's report on 0.6.2).
-        // Whatever share of the square lies on the surface is trusted in full. The strand-length level used to fill in the rest,
+        // Keep partial coverage at trim edges. The strand-length level used to fill in the rest,
         // and at a distance, where the square is 2-3 px and a trim's edge holds part of it, that washed the lit side over the
         // shaded one: Hikari's soft diagonal light across the trims when zooming out (0.6.5 vs without the fill at 10 m, frozen:
         // 4.4 mean difference, noise 0.6). Flicker stayed the same without it (15 m 0.43% -> 0.34%, 4 m 0.035% -> 0.051%,
@@ -668,7 +671,8 @@ float3 SceneLit(float3 color, float2 at, float depth, float gain, float brightes
         float rootPixels = 0.05 * LengthScale * Proj._22 * 0.5 * ViewportSize.y / max(viewDepth, 0.1);
         float near = log2(max(clamp(rootPixels / 3, 2, 8) * SurfaceLightSize.y / ViewportSize.y, 1));
         float4 s = SurfaceLightAround(at, near);
-        if (s.y > 0)
+        // In rain a lone accepted pixel lit a whole square of rejected roots. Use the wider fallback there.
+        if (s.y > 0 && (s.y >= 0.25 || SceneLuma.Load(int3(at, 0)).y > 0))
         {
             luma = s.x / s.y;
             tinted = s.zw / s.y;

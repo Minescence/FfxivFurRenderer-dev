@@ -48,6 +48,9 @@ namespace FurRenderer;
 /// "Other players" on, their fur counts against the others' budget); leaving GPose removes them. Brio spawns them in plain gear:
 /// "dress": [202, 203] applies the GPose character's Glamourer state to those objects (the coat's mod shows only where their
 /// Penumbra collection has it). "despawn": [202] removes those actors (a player leaving).
+/// "replay": "C:\\...\\captures\\name" saves the next fur draw's inputs and result into that folder (ReplayCapture) for
+/// FurRenderer.Tests ReplayTests, after "set" and "frames"; not with "capture". Capture in frozen GPose, with "set"
+/// TemporalSmoothing 0 for the in-game match (the last frames' fur, drawn at other camera jitters, isn't captured): see FurRenderer.Tests/README.md.
 /// </summary>
 internal sealed unsafe class DebugCapture
 {
@@ -72,21 +75,23 @@ internal sealed unsafe class DebugCapture
     private bool depth;
     private readonly List<string> applied = new();
     // Render-thread capture: armed at Present, filled by the render thread right after the fur draw, saved at the next Present.
+    private readonly object grabLock = new();
     private volatile bool armed;
     private int armedFrames;
-    private readonly List<byte[]> shots = new(); // the render thread adds while armed; Tick reads once armed is cleared
+    private readonly List<(byte[] Rgb, int Width, int Height)> shots = new(); // guarded by grabLock
     private int burst = 1;
-    private readonly List<nint> pending = new(); // a burst's staging copies, read after its last frame
+    private readonly List<(nint Texture, int X, int Y, int W, int H, bool Bgra, bool D24)> pending = new(); // a burst's staging copies, read after its last frame
     private float[][]? path; // camera keyframes over the burst: yaw, pitch, distance
-    private int readX, readY, readW, readH; // the region of the staging copies to read
-    private bool readBgra, readD24;
-    private int grabbedWidth, grabbedHeight;
     private string? grabError;
     // Each property a debug "set" changed: its value before the first set, and the value the last set left.
     private readonly Dictionary<string, (JToken Before, JToken Set)> overrides = new();
     // Lists replaced, not appended to (Newtonsoft's default fills the existing list).
     private static readonly Newtonsoft.Json.JsonSerializerSettings Replace = new() { ObjectCreationHandling = Newtonsoft.Json.ObjectCreationHandling.Replace };
     private DateTime stuckRequest; // a request file that couldn't be deleted: not read again until it changes
+    // Replay capture: the requested folder; armed for the render thread (TakeReplay) once the request's frames have passed;
+    // its result line (ReplayDone).
+    private string? replayDir, replayArmed, replayResult;
+    private int replayFrames;
 
     public DebugCapture(IDalamudPluginInterface pi, IGameConfig gameConfig, IObjectTable objectTable, IGameInteropProvider hooks,
         Configuration config, Func<float?, float?, float?, string> setCamera, Action requestTrace)
@@ -107,13 +112,27 @@ internal sealed unsafe class DebugCapture
     public string? Tick(Func<(nint Ctx, nint BackBuffer)?> acquire, Action<nint> release, Func<string> frameInfo)
     {
         HoldTime();
-        if (waitFrames < 0 && !armed && shots.Count == 0 && grabError == null)
+        if (waitFrames < 0 && !armed && shots.Count == 0 && grabError == null && replayDir == null)
         {
             if (++pollFrame % 30 != 0 || !File.Exists(RequestPath) || File.GetLastWriteTimeUtc(RequestPath) == stuckRequest) return null;
             Begin();
             return null;
         }
         if (waitFrames > 0 && --waitFrames > 0) return null;
+        if (replayDir != null)
+        {
+            if (waitFrames == 0)
+            {
+                (waitFrames, replayFrames) = (-1, 0);
+                Volatile.Write(ref replayResult, null);
+                Volatile.Write(ref replayArmed, replayDir);
+                return null;
+            }
+            if (Volatile.Read(ref replayResult) == null && ++replayFrames < 120) return null;
+            Volatile.Write(ref replayArmed, null);
+            applied.Add(Volatile.Read(ref replayResult) ?? "replay: no fur drawn within 120 frames");
+            replayDir = null;
+        }
         if (captureName != null && waitFrames == 0 && !atPresent)
         {
             // Hand the grab to the render thread; the swap chain read at Present races the render thread's next frame.
@@ -132,26 +151,36 @@ internal sealed unsafe class DebugCapture
         if (captureName != null)
         {
             var path = Path.Combine(directory, "captures", captureName + ".png");
-            if (armed || atPresent)
+            List<(byte[] Rgb, int Width, int Height)> captured;
+            string? error;
+            lock (grabLock)
             {
-                // Fur never drew (disabled, wrong draw point...): fall back to the presented frame.
-                result += armed ? "; fur not drawn, captured at Present" : "; captured at Present";
-                armed = false;
-                var target = acquire();
-                if (target != null)
+                if (armed || atPresent)
                 {
-                    try { Grab((ID3D11DeviceContext*)target.Value.Ctx, (ID3D11Texture2D*)target.Value.BackBuffer); }
-                    finally { release(target.Value.BackBuffer); }
+                    // Fur never drew (disabled, wrong draw point...): fall back to the presented frame.
+                    result += armed ? "; fur not drawn, captured at Present" : "; captured at Present";
+                    armed = false;
+                    ReleasePending();
+                    var target = acquire();
+                    if (target != null)
+                    {
+                        try { Grab((ID3D11DeviceContext*)target.Value.Ctx, (ID3D11Texture2D*)target.Value.BackBuffer); }
+                        finally { release(target.Value.BackBuffer); }
+                    }
                 }
+                captured = new List<(byte[], int, int)>(shots);
+                error = grabError;
+                shots.Clear();
+                grabError = null;
             }
-            if (shots.Count > 0)
+            if (captured.Count > 0)
             {
                 try
                 {
                     Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-                    for (var i = 0; i < shots.Count; i++)
-                        File.WriteAllBytes(burst > 1 ? $"{path[..^4]}_{i:D2}.png" : path, Png(shots[i], grabbedWidth, grabbedHeight));
-                    result += burst > 1 ? $"; captured {shots.Count} frames as {path[..^4]}_NN.png" : "; captured " + path;
+                    for (var i = 0; i < captured.Count; i++)
+                        File.WriteAllBytes(burst > 1 ? $"{path[..^4]}_{i:D2}.png" : path, Png(captured[i].Rgb, captured[i].Width, captured[i].Height));
+                    result += burst > 1 ? $"; captured {captured.Count} frames as {path[..^4]}_NN.png" : "; captured " + path;
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                 {
@@ -160,10 +189,8 @@ internal sealed unsafe class DebugCapture
             }
             else
             {
-                result += "; capture failed: " + (grabError ?? "no back buffer");
+                result += "; capture failed: " + (error ?? "no back buffer");
             }
-            shots.Clear();
-            grabError = null;
             captureName = null;
         }
         try { File.WriteAllText(Path.Combine(directory, "debug-result.txt"), result); }
@@ -171,14 +198,24 @@ internal sealed unsafe class DebugCapture
         return result;
     }
 
+    /// <summary>Render thread, before the fur draw: the folder of an armed replay capture, once (then <see cref="ReplayDone"/>).</summary>
+    public string? TakeReplay() => Interlocked.Exchange(ref replayArmed, null);
+
+    /// <summary>Render thread: a replay capture's result line, reported at the next Present.</summary>
+    public void ReplayDone(string result) => Volatile.Write(ref replayResult, result);
+
     /// <summary>Render thread, right after the fur draw (before the UI): grabs the frame when a capture is armed.</summary>
     public void OnFurDrawn(ID3D11DeviceContext* ctx, ID3D11Texture2D* target, ID3D11Texture2D* sceneDepth)
     {
         if (!armed) return;
-        // A burst copies each frame on the GPU and reads them all after the last one: reading every frame stalled the GPU each
-        // time, which changes the frame timing a flicker may depend on.
-        Grab(ctx, depth && sceneDepth != null ? sceneDepth : target, pending.Count + 1 >= burst);
-        if (shots.Count >= burst || grabError != null) armed = false;
+        lock (grabLock)
+        {
+            if (!armed) return;
+            // A burst copies each frame on the GPU and reads them all after the last one: reading every frame stalled the GPU each
+            // time, which changes the frame timing a flicker may depend on.
+            Grab(ctx, depth && sceneDepth != null ? sceneDepth : target, pending.Count + 1 >= burst);
+            if (shots.Count >= burst || grabError != null) armed = false;
+        }
     }
 
     private void Grab(ID3D11DeviceContext* ctx, ID3D11Texture2D* source, bool read = true)
@@ -208,16 +245,12 @@ internal sealed unsafe class DebugCapture
         fw->ClientTime.IsEorzeaTimeOverridden = true;
     }
 
-    /// <summary>Hands the time back to the game.</summary>
-    public void ReleaseHolds() => Hold(-1);
-
-    /// <summary>Unload: hands the time and weather back and frees a burst's staging textures. Call after the render thread has left OnFurDrawn.</summary>
-    public void Dispose()
+    /// <summary>Release game controls on the unload thread. Staging textures must wait for the last draw.</summary>
+    public void StopControls()
     {
         armed = false;
-        ReleaseHolds();
+        Hold(-1);
         weatherHook?.Dispose();
-        ReleasePending();
     }
 
     // Brio 0.8's way (EnvironmentService): its signature for the zone's weather update, skipped while held, and a 0.5 s fade.
@@ -436,6 +469,11 @@ internal sealed unsafe class DebugCapture
             }
             if (root.TryGetProperty("frames", out var f)) frames = Math.Clamp(f.GetInt32(), 1, 3600);
             if (root.TryGetProperty("capture", out var c)) captureName = string.Concat(c.GetString()!.Split(Path.GetInvalidFileNameChars()));
+            if (root.TryGetProperty("replay", out var rp))
+            {
+                if (captureName != null) throw new FormatException("replay and capture can't be combined");
+                replayDir = Path.GetFullPath(rp.GetString()!); // an absolute folder; FurRenderer.Tests ReplayTests reads it
+            }
             if (root.TryGetProperty("scale", out var s)) scale = Math.Max(1, s.GetInt32());
             if (root.TryGetProperty("crop", out var r)) crop = r.EnumerateArray().Select(e => e.GetInt32()).ToArray();
             if (root.TryGetProperty("atPresent", out var ap)) atPresent = ap.GetBoolean();
@@ -462,6 +500,11 @@ internal sealed unsafe class DebugCapture
         {
             try { File.Delete(RequestPath); }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException) { stuckRequest = File.GetLastWriteTimeUtc(RequestPath); }
+            captureName = null;
+            replayDir = null;
+            path = null;
+            burst = 1;
+            frames = 0;
             applied.Add("bad request: " + ex.Message);
         }
         waitFrames = frames;
@@ -505,46 +548,50 @@ internal sealed unsafe class DebugCapture
             var box = new D3D11_BOX { left = (uint)x0, top = (uint)y0, front = 0, right = (uint)(x0 + w), bottom = (uint)(y0 + h), back = 1 };
             ctx->CopySubresourceRegion((ID3D11Resource*)staging, 0, 0, 0, 0, (ID3D11Resource*)source, 0, &box);
         }
-        pending.Add((nint)staging);
-        (readX, readY, readW, readH, readBgra, readD24) = d24 ? (x0, y0, w, h, false, true) : (0, 0, w, h, bgra, false);
+        pending.Add(d24 ? ((nint)staging, x0, y0, w, h, false, true) : ((nint)staging, 0, 0, w, h, bgra, false));
     }
 
     private void ReadPending(ID3D11DeviceContext* ctx)
     {
-        int ow = readW / scale, oh = readH / scale;
-        foreach (var t in pending)
+        foreach (var (t, readX, readY, readW, readH, readBgra, readD24) in pending)
         {
+            int ow = Math.Max(1, readW / scale), oh = Math.Max(1, readH / scale);
             var staging = (ID3D11Resource*)t;
             D3D11_MAPPED_SUBRESOURCE mapped;
             var hr = ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mapped);
             if (hr.FAILED) throw new InvalidOperationException($"Map 0x{hr.Value:X8}");
-            var rgb = new byte[ow * oh * 3];
-            for (var y = 0; y < oh; y++)
+            try
             {
-                var row = (byte*)mapped.pData + (readY + y * scale) * mapped.RowPitch;
-                for (var x = 0; x < ow; x++)
+                var rgb = new byte[ow * oh * 3];
+                for (var y = 0; y < oh; y++)
                 {
-                    var p = row + (readX + x * scale) * 4;
-                    var o = (y * ow + x) * 3;
-                    if (readD24)
+                    var row = (byte*)mapped.pData + (readY + y * scale) * mapped.RowPitch;
+                    for (var x = 0; x < ow; x++)
                     {
-                        rgb[o] = rgb[o + 1] = rgb[o + 2] = (byte)(255 * Math.Sqrt((p[0] | p[1] << 8 | p[2] << 16) / 16777215.0));
-                        continue;
+                        var p = row + (readX + x * scale) * 4;
+                        var o = (y * ow + x) * 3;
+                        if (readD24)
+                        {
+                            rgb[o] = rgb[o + 1] = rgb[o + 2] = (byte)(255 * Math.Sqrt((p[0] | p[1] << 8 | p[2] << 16) / 16777215.0));
+                            continue;
+                        }
+                        rgb[o] = alpha ? p[3] : readBgra ? p[2] : p[0];
+                        rgb[o + 1] = alpha ? p[3] : p[1];
+                        rgb[o + 2] = alpha ? p[3] : readBgra ? p[0] : p[2];
                     }
-                    rgb[o] = alpha ? p[3] : readBgra ? p[2] : p[0];
-                    rgb[o + 1] = alpha ? p[3] : p[1];
-                    rgb[o + 2] = alpha ? p[3] : readBgra ? p[0] : p[2];
                 }
+                shots.Add((rgb, ow, oh));
             }
-            ctx->Unmap(staging, 0);
-            shots.Add(rgb);
+            finally
+            {
+                ctx->Unmap(staging, 0);
+            }
         }
-        (grabbedWidth, grabbedHeight) = (ow, oh);
     }
 
-    private void ReleasePending()
+    public void ReleasePending()
     {
-        foreach (var t in pending) ((ID3D11Texture2D*)t)->Release();
+        foreach (var (t, _, _, _, _, _, _) in pending) ((ID3D11Texture2D*)t)->Release();
         pending.Clear();
     }
 

@@ -8,14 +8,27 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
 
+  <!-- As the plugin: with DevTools.flag the plugin has ReplayCapture, and SyntheticCapture uses it. -->
+  <PropertyGroup>
+    <DevToolsFlag Condition="'$(DevToolsFlag)' == '' And Exists('..\FurRenderer\DevTools.flag')">true</DevToolsFlag>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(DevToolsFlag)' == 'true'">
+    <DefineConstants>$(DefineConstants);DEV_TOOLS</DefineConstants>
+  </PropertyGroup>
+
   <ItemGroup>
-    <!-- FrameConstants only uses System.Numerics, so the plugin's Dalamud references aren't needed at runtime. Building the reference still needs them (HintPath), as the plugin's own build does. -->
     <ProjectReference Include="..\FurRenderer\FurRenderer.csproj" />
     <Content Include="..\FurRenderer\Shaders\Fur.hlsl" Link="Fur.hlsl" CopyToOutputDirectory="PreserveNewest" />
-    <!-- ShaderBindingTests compiles and reflects the shaders through Renderer, which uses TerraFX: copied here, unlike the plugin's references. -->
+    <!-- Copied here, unlike the plugin's references: the tests run Renderer (TerraFX), load replay configs (Configuration is a
+         Dalamud IPluginConfiguration, read with Newtonsoft.Json). Newtonsoft as a package at Dalamud's version: the test SDK
+         brings 13.0.3, which lacks overloads the plugin compiles against. -->
     <Reference Include="TerraFX.Interop.Windows">
       <HintPath>$(APPDATA)\XIVLauncher\addon\Hooks\dev\TerraFX.Interop.Windows.dll</HintPath>
     </Reference>
+    <Reference Include="Dalamud">
+      <HintPath>$(APPDATA)\XIVLauncher\addon\Hooks\dev\Dalamud.dll</HintPath>
+    </Reference>
+    <PackageReference Include="Newtonsoft.Json" Version="13.0.4" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
     <PackageReference Include="xunit" Version="2.9.3" />
     <PackageReference Include="xunit.runner.visualstudio" Version="3.1.5">

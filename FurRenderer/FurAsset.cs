@@ -36,17 +36,20 @@ internal sealed class FurAsset
     {
         var bytes = File.ReadAllBytes(path);
         var span = bytes.AsSpan();
-        if (!span[..4].SequenceEqual("FURA"u8)) throw new InvalidDataException($"{path}: not a .furasset");
+        if (bytes.Length < 20 || !span[..4].SequenceEqual("FURA"u8)) throw new InvalidDataException($"{path}: not a .furasset");
         var version = BitConverter.ToUInt32(bytes, 4);
         var strands = checked((int)BitConverter.ToUInt32(bytes, 8));
         var ppc = BitConverter.ToUInt32(bytes, 12);
         var boneCount = checked((int)BitConverter.ToUInt32(bytes, 16));
         if (version != 3 || ppc != PointsPerStrand) throw new InvalidDataException($"{path}: unsupported version {version} / points {ppc}");
+        if (boneCount > Renderer.MaxBones || boneCount > bytes.Length - 20) throw new InvalidDataException($"{path}: bone count out of range");
         var offset = 20;
         var names = new string[boneCount];
         for (var i = 0; i < boneCount; i++)
         {
+            if (offset >= bytes.Length) throw new InvalidDataException($"{path}: truncated bone table");
             int len = bytes[offset++];
+            if (len > bytes.Length - offset) throw new InvalidDataException($"{path}: truncated bone name");
             names[i] = Encoding.UTF8.GetString(bytes, offset, len);
             offset += len;
         }
@@ -54,12 +57,12 @@ internal sealed class FurAsset
         var pointBytes = checked(strands * PointsPerStrand * Marshal.SizeOf<StrandPoint>());
         var skinBytes = checked(strands * Marshal.SizeOf<StrandSkin>());
         var meshAt = checked(offset + pointBytes + skinBytes);
-        if (bytes.Length < meshAt + 8) throw new InvalidDataException($"{path}: size mismatch");
+        if (bytes.Length < meshAt + 8L) throw new InvalidDataException($"{path}: size mismatch");
         var meshVertices = checked((int)BitConverter.ToUInt32(bytes, meshAt));
         var meshIndices = checked((int)BitConverter.ToUInt32(bytes, meshAt + 4));
         var vertexBytes = checked(meshVertices * Marshal.SizeOf<MeshVertex>());
         var meshSkinBytes = checked(meshVertices * Marshal.SizeOf<StrandSkin>());
-        if (bytes.Length != meshAt + 8 + vertexBytes + meshSkinBytes + meshIndices * 4L || meshIndices % 3 != 0)
+        if (bytes.Length != meshAt + 8L + vertexBytes + meshSkinBytes + meshIndices * 4L || meshIndices % 3 != 0)
             throw new InvalidDataException($"{path}: size mismatch");
         var points = MemoryMarshal.Cast<byte, StrandPoint>(span.Slice(offset, pointBytes)).ToArray();
         var skins = MemoryMarshal.Cast<byte, StrandSkin>(span.Slice(offset + pointBytes, skinBytes)).ToArray();

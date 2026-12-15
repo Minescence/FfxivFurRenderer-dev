@@ -136,6 +136,8 @@ internal sealed unsafe class Renderer : IDisposable
     private uint ownDepthW, ownDepthH;
     private ID3D11RenderTargetView* rtv; // the frame's target (back buffer or ToneAdjustSource), during Draw only
     private uint frameIndex;
+    /// <summary>When true, temporal history is kept regardless of wall-clock gaps between draws (for deterministic offline replays).</summary>
+    internal bool IgnoreHistoryTimeout { get; set; }
     private ID3D11Texture2D* sceneCopy;
     private ID3D11ShaderResourceView* sceneCopySrv;
     private ID3D11Texture2D* sceneLuma;
@@ -574,10 +576,18 @@ internal sealed unsafe class Renderer : IDisposable
     /// <summary>Back buffer, depth mode and camera of the last draw (for the debug log).</summary>
     public string LastDrawInfo { get; private set; } = "";
 
+    /// <summary>The key light the last draw used, after easing: what a replay passes as its game light.</summary>
+    public Vector3 KeyLight => keyLight;
+
+    /// <summary>The next draw's FrameIndex (it picks which hidden strands are retested): a replay capture saves it, a replay sets it.</summary>
+    internal uint FrameIndex { get => frameIndex; set => frameIndex = value; }
+
     /// <summary>Draws each item's <see cref="FurDraw.Density"/> of its strands.</summary>
     /// <param name="sceneAlbedo">GBuffer 2, see <see cref="GameInterop.GetSceneAlbedo"/>; without it SceneLit can't tell other surfaces from the item.</param>
+    /// <param name="gameLight">The game's sun or moon (<see cref="GameInterop.KeyLightDirection"/>), null for the configured direction. A
+    /// parameter so the renderer reads no game memory and can replay captured frames offline (FurRenderer.Tests ReplayTests).</param>
     public void Draw(ID3D11DeviceContext* ctx, ID3D11Texture2D* backBuffer, ID3D11ShaderResourceView* sceneDepth, ID3D11ShaderResourceView* sceneAlbedo,
-        Vector2 depthSize, List<FurDraw> draws, Matrix4x4 view, Matrix4x4 proj, Vector2 jitter, int childCount, Configuration cfg)
+        Vector2 depthSize, List<FurDraw> draws, Matrix4x4 view, Matrix4x4 proj, Vector2 jitter, Vector3? gameLight, int childCount, Configuration cfg)
     {
         FinishTableReads(ctx);
         if (draws.Count == 0) return;
@@ -594,7 +604,7 @@ internal sealed unsafe class Renderer : IDisposable
 
         // Constants
         Matrix4x4.Invert(view, out var invView);
-        var lightTarget = GameInterop.KeyLightDirection() ?? (cfg.LightDirection.LengthSquared() > 0 ? Vector3.Normalize(cfg.LightDirection) : Vector3.UnitY);
+        var lightTarget = gameLight ?? (cfg.LightDirection.LengthSquared() > 0 ? Vector3.Normalize(cfg.LightDirection) : Vector3.UnitY);
         // Eased over about a second: the game's light jumps between moon and sun at 06:00 and 18:00, and the fur would pop.
         var now = Stopwatch.GetTimestamp();
         var step = keyLightTime != 0 ? 1f - MathF.Exp(-3f * (float)Stopwatch.GetElapsedTime(keyLightTime, now).TotalSeconds) : 1f;
@@ -618,7 +628,7 @@ internal sealed unsafe class Renderer : IDisposable
             LightIntensity = cfg.LightIntensity,
             BaseColor = cfg.BaseColor, // RecolorUndyed is per item: BindMaterials
             // Without a recent result (none yet, resized, or the fur not drawn for a while), start from this frame.
-            TemporalBlend = historyTime != 0 && Stopwatch.GetElapsedTime(historyTime).TotalSeconds < 0.5 ? 1f - Math.Clamp(cfg.TemporalSmoothing, 0f, 0.9f) : 1f,
+            TemporalBlend = historyTime != 0 && (IgnoreHistoryTimeout || Stopwatch.GetElapsedTime(historyTime).TotalSeconds < 0.5) ? 1f - Math.Clamp(cfg.TemporalSmoothing, 0f, 0.9f) : 1f,
             RootDarken = cfg.RootDarken,
             UndercoatDarken = cfg.UndercoatDarken,
             AmbientColor = cfg.AmbientColor,
@@ -928,7 +938,7 @@ internal sealed unsafe class Renderer : IDisposable
         ctx->Draw(3, 0);
 
         // Fur depth into the game's depth buffer, for depth-based post effects (ReShade). Only when it maps 1:1 to the frame.
-        if (sceneDepth != null && (uint)depthSize.X == bbDesc.Width && (uint)depthSize.Y == bbDesc.Height && EnsureSceneDepthDsv(sceneDepth))
+        if (fc.UseSceneDepth != 0 && sceneDepth != null && (uint)depthSize.X == bbDesc.Width && (uint)depthSize.Y == bbDesc.Height && EnsureSceneDepthDsv(sceneDepth))
         {
             ID3D11ShaderResourceView* none = null;
             ctx->PSSetShaderResources(3, 1, &none); // the scene depth can't be read while it is the target
@@ -1147,10 +1157,20 @@ internal sealed unsafe class Renderer : IDisposable
             Check(MakeTexture(desc, out idTarget, out idRtv, out idSrv), "MakeTexture(strand ids)");
             (idW, idH, idSamples) = (bb.Width, bb.Height, sampleCount);
         }
-        if (seenNow != null && seenCapacity >= strands) return;
+        if (seenNow != null && seenNowUav != null && seenCapacity >= strands) return;
         Release(ref seenNowUav); Release(ref seenNow);
-        seenCapacity = Math.Max(strands, 1u << 20);
-        CreateUavBuffer((int)seenCapacity, ref seenNow, ref seenNowUav);
+        var nextCapacity = Math.Max(strands, 1u << 20);
+        try
+        {
+            CreateUavBuffer((int)nextCapacity, ref seenNow, ref seenNowUav);
+            seenCapacity = nextCapacity;
+        }
+        catch
+        {
+            Release(ref seenNowUav); Release(ref seenNow);
+            seenCapacity = 0;
+            throw;
+        }
     }
 
     private void CreateUavBuffer(int count, ref ID3D11Buffer* buffer, ref ID3D11UnorderedAccessView* uav)
@@ -1240,7 +1260,7 @@ internal sealed unsafe class Renderer : IDisposable
             Check(device->CreateComputeShader(b, (nuint)code[entry].Length, null, out_), $"CreateComputeShader({entry})");
     }
 
-    private static byte[] Compile(byte[] source, string path, string entry, string target)
+    internal static byte[] Compile(byte[] source, string path, string entry, string target) // internal: SceneLitTests adds an entry point
     {
         ID3DBlob* code = null;
         ID3DBlob* errors = null;
@@ -1342,7 +1362,7 @@ internal sealed unsafe class Renderer : IDisposable
         private readonly ID3D11BlendState* blend;
         private readonly ID3D11DepthStencilState* depth;
         private readonly uint stencilRef, sampleMask, viewportCount;
-        private readonly D3D11_VIEWPORT viewport;
+        private readonly D3D11_VIEWPORT[] viewports = new D3D11_VIEWPORT[16]; // D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE
         private readonly Vector4 blendFactor;
         private readonly ID3D11InputLayout* layout;
         private readonly D3D_PRIMITIVE_TOPOLOGY topology;
@@ -1374,7 +1394,9 @@ internal sealed unsafe class Renderer : IDisposable
             ID3D11BlendState* bs; Vector4 bf; uint sm;
             ctx->OMGetBlendState(&bs, (float*)&bf, &sm); blend = bs; blendFactor = bf; sampleMask = sm;
             ID3D11DepthStencilState* ds; uint sr; ctx->OMGetDepthStencilState(&ds, &sr); depth = ds; stencilRef = sr;
-            uint vc = 1; D3D11_VIEWPORT vp; ctx->RSGetViewports(&vc, &vp); viewportCount = vc; viewport = vp;
+            uint vc = (uint)viewports.Length;
+            fixed (D3D11_VIEWPORT* vp = viewports) ctx->RSGetViewports(&vc, vp);
+            viewportCount = vc;
             ID3D11InputLayout* il; ctx->IAGetInputLayout(&il); layout = il;
             D3D_PRIMITIVE_TOPOLOGY tp; ctx->IAGetPrimitiveTopology(&tp); topology = tp;
             ID3D11VertexShader* v; ctx->VSGetShader(&v, null, null); vs = v;
@@ -1405,7 +1427,7 @@ internal sealed unsafe class Renderer : IDisposable
             var bf = blendFactor;
             ctx->OMSetBlendState(blend, (float*)&bf, sampleMask);
             ctx->OMSetDepthStencilState(depth, stencilRef);
-            if (viewportCount > 0) { var vp = viewport; ctx->RSSetViewports(1, &vp); }
+            fixed (D3D11_VIEWPORT* vp = viewports) ctx->RSSetViewports(viewportCount, viewportCount > 0 ? vp : null);
             ctx->IASetInputLayout(layout);
             ctx->IASetPrimitiveTopology(topology);
             ctx->VSSetShader(vs, null, 0);

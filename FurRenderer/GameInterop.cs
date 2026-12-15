@@ -51,16 +51,18 @@ internal sealed unsafe class GameInterop : IDisposable
     /// The game's key light as the direction towards it: the sun by day, the moon at night. Null where the read isn't a downward
     /// unit vector (another game version, no EnvManager).
     /// </summary>
-    // Not in FFXIVClientStructs: EnvManager +1264 (its EnvSimulator +16) is the direction that light travels. Found by dumping
-    // EnvManager at held Eorzea times (2026-11-27): it swings east to west, stays 35 degrees or more above the horizon and jumps
+    // shortcut: ClientStructs exposes EnvSimulator but not its light direction. Replace +16 when the field is named.
+    // EnvManager dumps at held Eorzea times (2026-11-27) showed it swings east to west, stays 35 degrees or more above the horizon and jumps
     // from moon to sun at 06:00 and back at 18:00; +1280 holds its colour (0 at those jumps). EnvManager.ShadowCamera is identity.
     public static Vector3? KeyLightDirection()
     {
         // Not Instance(): it throws when a game patch breaks its signature, and the fur would stop instead of using the fallback.
         var pp = FFXIVClientStructs.FFXIV.Client.Graphics.Environment.EnvManager.StaticAddressPointers.ppInstance;
         var env = pp != null ? *pp : null;
-        if (env == null) return null;
-        var travel = *(Vector3*)((byte*)env + 1264);
+        const int directionOffset = 16;
+        if (env == null || sizeof(FFXIVClientStructs.FFXIV.Client.Graphics.Environment.EnvSimulator) < directionOffset + sizeof(Vector3))
+            return null;
+        var travel = *(Vector3*)((byte*)&env->EnvSimulator + directionOffset);
         return float.IsFinite(travel.X + travel.Y + travel.Z) && MathF.Abs(travel.LengthSquared() - 1) < 0.01f && travel.Y < 0 ? -travel : null;
     }
 
@@ -206,6 +208,7 @@ internal sealed unsafe class GameInterop : IDisposable
             own->GetDesc(&ownDesc);
             if (ownDesc.Format == readable)
             {
+                ReleaseDepthSrv();
                 DepthInfo = info + ": using game SRV";
                 depth = own;
                 return true;
@@ -493,7 +496,7 @@ internal sealed unsafe class GameInterop : IDisposable
         else
         {
             var target = GetTargetObject();
-            if (target != null)
+            if (target != null && target->IsCharacter())
                 AddProp(props, (FFXIVClientStructs.FFXIV.Client.Game.Object.GameObject*)((Character*)target)->CompanionData.CompanionObject);
         }
 
@@ -533,7 +536,7 @@ internal sealed unsafe class GameInterop : IDisposable
     public ID3D11ShaderResourceView* GetColorTable(nint characterBase, int slot, int material)
     {
         var character = AsCharacter(characterBase);
-        if (character == null || character->ColorTableTextures == null || material >= CharacterBase.MaterialsPerSlot)
+        if (character == null || character->ColorTableTextures == null || slot < 0 || slot >= character->SlotCount || material < 0 || material >= CharacterBase.MaterialsPerSlot)
             return null;
         var table = character->ColorTableTextures[slot * CharacterBase.MaterialsPerSlot + material];
         if (table == null || table->D3D11ShaderResourceView == null)
