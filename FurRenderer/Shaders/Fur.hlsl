@@ -410,7 +410,7 @@ bool StrandVisible(uint strand, float4x4 m)
     float reach = Gravity > 0 ? 1.1 : 0.55;
     float radius = length(grown) * reach + (ChildSpread + Points[strand * 4].w * WidthScale * max(3.0, CoverageScale)) * scale;
     float3 center = mul(float4(rootModel, 1), m).xyz + grown * (1.1 - reach);
-    if (FurStyle == 1u)
+    if ((FurStyle & 1u) != 0u)
     {
         // Wall Fur strands bend in any tangential direction up to ~0.48 * WallPileScale metres from the root.
         float wallLen = 0.48 * WallPileScale * scale;
@@ -810,7 +810,10 @@ bool Unexplained(float3 scene, float3 albedo)
 float4 PSSceneLuma(float4 pos : SV_Position) : SV_Target
 {
     int2 p = int2(pos.xy);
-    float3 scene = pow(saturate(SceneColor.Load(int3(p, 0)).rgb), OutputGamma);
+    // FFXIV's scene colour buffer (RTM+0x068, R16G16B16A16_FLOAT) holds extended gamma-encoded scene colour
+    // (1:1 with BackBuffer over [0, 1], with peaks > 1.0 shoulder-compressed later by bloom/tone-mapping).
+    float3 raw = SceneColor.Load(int3(p, 0)).rgb;
+    float3 scene = pow((FurStyle & 2u) != 0u ? clamp(raw, 0.0, 1.5) : saturate(raw), OutputGamma);
     float3 albedo = SceneAlbedo.Load(int3(float2(p) * DepthUvScale, 0)).rgb;
     albedo *= albedo;
     // Depth 0 (as off-screen) keeps SceneLit and PSSurfaceLight from taking light there.
@@ -1058,6 +1061,8 @@ float4 PSTemporal(float4 pos : SV_Position) : SV_Target
 {
     int2 p = int2(pos.xy);
     float4 current = FurLayer.Load(int3(p, 0));
+    if ((FurStyle & 2u) != 0u)
+        current = float4(max(current.rgb, 0.0), saturate(current.a));
     if (TemporalBlend >= 1)
         return current;
     float4 sum = 0, squares = 0, lo = 1e9, hi = -1e9;

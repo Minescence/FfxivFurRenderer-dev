@@ -365,6 +365,135 @@ public sealed unsafe class HeadlessRenderTests(GpuFixture fixture, ITestOutputHe
     }
 #endif
 
+    [Fact]
+    public void Hdr_scene_target_renders_classic_and_wall_preserves_alpha_and_switches_cleanly_with_ldr()
+    {
+        var patch = TestDataBuilder.BuildQuadPatch(0, new(0, 1.0f, 0), 0.55f, 0.75f, segs: 4);
+        var asset = FurGrower.Grow(TestDataBuilder.BuildV6Mdl(["j_kosi"], [patch]), 1u, uint.MaxValue, 4_000_000)!;
+        using var bench = new MiniScene(fixture.Gpu, Width, Height);
+        using var mat = new TestMaterial(fixture.Gpu, RubyRed, RubyRed);
+        using var renderer = new Renderer(fixture.Gpu.Device, Replay.Shaders) { IgnoreHistoryTimeout = true };
+        using var buffers = renderer.CreateBuffers(asset);
+        var draws = new List<FurDraw> { new(buffers, [Matrix4x4.Identity], mat.Srvs, 1f, false) };
+        var cam = LookAt(new(0.15f, 1.0f, 1.65f), new(0, 1.0f, 0));
+        var proj = ReverseZProj(Width, Height);
+        var sun = Vector3.Normalize(new(-0.55f, 0.55f, 0.65f));
+
+        // Seed the scene once so LDR and HDR tests share identical depth, albedo, and base RGB lighting.
+        bench.DrawScene(cam, proj, Vector2.Zero, sun, [(asset, RubyRed, RubyRed)], []);
+        var baseLdr = fixture.Gpu.ReadImage(bench.BackBuffer);
+
+        const float sentinelAlpha = 0.375f;
+        var initialHdrBytes = new byte[Width * Height * 8];
+        for (var y = 0; y < Height; y++)
+            for (var x = 0; x < Width; x++)
+            {
+                var si = (y * Width + x) * 4;
+                var di = (y * Width + x) * 8;
+                // Place bright >1.0 HDR values in top-left corner outside the coat to verify HDR peaks survive compositing.
+                var brightCorner = x < 32 && y < 32;
+                var r = brightCorner ? 1.35f : baseLdr.Rgba[si] / 255f;
+                var g = brightCorner ? 1.25f : baseLdr.Rgba[si + 1] / 255f;
+                var b = brightCorner ? 1.15f : baseLdr.Rgba[si + 2] / 255f;
+                BitConverter.TryWriteBytes(initialHdrBytes.AsSpan(di, 2), BitConverter.HalfToUInt16Bits((Half)r));
+                BitConverter.TryWriteBytes(initialHdrBytes.AsSpan(di + 2, 2), BitConverter.HalfToUInt16Bits((Half)g));
+                BitConverter.TryWriteBytes(initialHdrBytes.AsSpan(di + 4, 2), BitConverter.HalfToUInt16Bits((Half)b));
+                BitConverter.TryWriteBytes(initialHdrBytes.AsSpan(di + 6, 2), BitConverter.HalfToUInt16Bits((Half)sentinelAlpha));
+            }
+
+        ID3D11Texture2D* MakeHdrTarget()
+        {
+            fixed (byte* p = initialHdrBytes)
+            {
+                var desc = new D3D11_TEXTURE2D_DESC
+                {
+                    Width = Width,
+                    Height = Height,
+                    MipLevels = 1,
+                    ArraySize = 1,
+                    Format = DXGI_FORMAT_R16G16B16A16_FLOAT,
+                    BindFlags = (uint)(D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE),
+                };
+                var init = new[] { new D3D11_SUBRESOURCE_DATA { pSysMem = p, SysMemPitch = (uint)(Width * 8) } };
+                return fixture.Gpu.Texture(desc, init);
+            }
+        }
+
+        float[] ReadHdrFloats(ID3D11Texture2D* tex)
+        {
+            var outFloats = new float[Width * Height * 4];
+            fixture.Gpu.Read(tex, 0, (row, y) =>
+            {
+                for (var x = 0; x < Width; x++)
+                {
+                    var o = ((int)y * Width + x) * 4;
+                    var p = row.Slice(x * 8, 8);
+                    outFloats[o] = (float)BitConverter.UInt16BitsToHalf(BitConverter.ToUInt16(p.Slice(0, 2)));
+                    outFloats[o + 1] = (float)BitConverter.UInt16BitsToHalf(BitConverter.ToUInt16(p.Slice(2, 2)));
+                    outFloats[o + 2] = (float)BitConverter.UInt16BitsToHalf(BitConverter.ToUInt16(p.Slice(4, 2)));
+                    outFloats[o + 3] = (float)BitConverter.UInt16BitsToHalf(BitConverter.ToUInt16(p.Slice(6, 2)));
+                }
+            });
+            return outFloats;
+        }
+
+        foreach (var (style, msaa) in new[] { (FurStyle.WallFur, 2), (FurStyle.WallFur, 1), (FurStyle.Classic, 4) })
+        {
+            var cfg = new Configuration { Style = style, TemporalSmoothing = 0f, TemporalDither = false };
+            cfg.SetMsaaSamples(msaa);
+
+            // Render LDR baseline.
+            bench.DrawScene(cam, proj, Vector2.Zero, sun, [(asset, RubyRed, RubyRed)], []);
+            renderer.FrameIndex = 42;
+            renderer.Draw(fixture.Gpu.Context, bench.BackBuffer, bench.DepthView, bench.AlbedoView, new(Width, Height), draws, cam, proj, Vector2.Zero, sun, cfg.ChildCount, cfg);
+            var ldrImg = fixture.Gpu.ReadImage(bench.BackBuffer);
+
+            // Render HDR scene target on the exact same Renderer (verifies dynamic LDR <-> HDR target rebuild).
+            bench.DrawScene(cam, proj, Vector2.Zero, sun, [(asset, RubyRed, RubyRed)], []);
+            var hdrTarget = MakeHdrTarget();
+            try
+            {
+                renderer.FrameIndex = 42;
+                renderer.Draw(fixture.Gpu.Context, hdrTarget, bench.DepthView, bench.AlbedoView, new(Width, Height), draws, cam, proj, Vector2.Zero, sun, cfg.ChildCount, cfg);
+                var hdr = ReadHdrFloats(hdrTarget);
+
+                int changedPixels = 0;
+                double sumDelta = 0;
+                float maxAlphaErr = 0;
+                for (var y = 0; y < Height; y++)
+                    for (var x = 0; x < Width; x++)
+                    {
+                        var o = (y * Width + x) * 4;
+                        var (r, g, b, a) = (hdr[o], hdr[o + 1], hdr[o + 2], hdr[o + 3]);
+                        Assert.True(float.IsFinite(r) && float.IsFinite(g) && float.IsFinite(b) && float.IsFinite(a), $"Non-finite HDR pixel at ({x},{y})");
+                        Assert.True(r >= 0f && g >= 0f && b >= 0f, $"Negative HDR RGB at ({x},{y}): ({r},{g},{b})");
+                        maxAlphaErr = Math.Max(maxAlphaErr, MathF.Abs(a - sentinelAlpha));
+                        if (x < 32 && y < 32)
+                        {
+                            Assert.True(r > 1.3f && g > 1.2f && b > 1.1f, $"Bright HDR peak outside coat was clamped at ({x},{y}): ({r},{g},{b})");
+                            continue;
+                        }
+                        var lr = ldrImg.Rgba[o] / 255f;
+                        var lg = ldrImg.Rgba[o + 1] / 255f;
+                        var lb = ldrImg.Rgba[o + 2] / 255f;
+                        var br = baseLdr.Rgba[o] / 255f;
+                        if (MathF.Abs(r - br) > 0.02f || MathF.Abs(g - baseLdr.Rgba[o + 1] / 255f) > 0.02f)
+                            changedPixels++;
+                        sumDelta += (MathF.Abs(r - lr) + MathF.Abs(g - lg) + MathF.Abs(b - lb)) / 3.0;
+                    }
+                var meanDelta255 = sumDelta / (Width * Height - 32 * 32) * 255.0;
+                output.WriteLine($"HDR {style} {msaa}x MSAA: changed={changedPixels:N0} px, meanDeltaVsLdr={meanDelta255:F3}/255, maxAlphaErr={maxAlphaErr:F5}");
+                Assert.True(changedPixels > 2000, $"Expected fur pixels drawn on HDR target for {style} {msaa}x, got {changedPixels}");
+                Assert.True(meanDelta255 < 3.0, $"HDR {style} {msaa}x diverged from LDR by {meanDelta255:F3}/255");
+                Assert.True(maxAlphaErr < 0.002f, $"HDR composite modified target alpha by {maxAlphaErr:F5}");
+            }
+            finally
+            {
+                hdrTarget->Release();
+            }
+        }
+    }
+
     private static Matrix4x4 LookAt(Vector3 eye, Vector3 target) => Matrix4x4.CreateLookAt(eye, target, Vector3.UnitY);
 
     private static Matrix4x4 ReverseZProj(int w, int h)

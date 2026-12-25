@@ -111,6 +111,7 @@ internal sealed unsafe class Renderer : IDisposable
     private ID3D11ShaderResourceView* bonesSrv;
     private ID3D11BlendState* blend;
     private ID3D11BlendState* compositeBlend;
+    private ID3D11BlendState* compositeBlendHdr;
     private ID3D11BlendState* maxBlend;
     private ID3D11RasterizerState* raster;
     private ID3D11DepthStencilState* depthState;
@@ -120,6 +121,9 @@ internal sealed unsafe class Renderer : IDisposable
     private uint sampleCount;
     private uint maxSampleCount; // 8 where the GPU has it
     private bool supports2x;
+    private uint maxSampleCountHdr;
+    private bool supports2xHdr;
+    private bool ownTargetHdr;
     private ID3D11Texture2D* furColor;
     private ID3D11RenderTargetView* furColorRtv;
     private ID3D11Texture2D* ownDepth;
@@ -387,6 +391,10 @@ internal sealed unsafe class Renderer : IDisposable
         sampleCount = device->CheckMultisampleQualityLevels(DXGI_FORMAT_R8G8B8A8_UNORM, 8, &colorLevels).SUCCEEDED && colorLevels > 0
             && device->CheckMultisampleQualityLevels(DXGI_FORMAT_D32_FLOAT, 8, &depthLevels).SUCCEEDED && depthLevels > 0 ? 8u : 4u;
         maxSampleCount = sampleCount;
+        supports2xHdr = device->CheckMultisampleQualityLevels(DXGI_FORMAT_R16G16B16A16_FLOAT, 2, &colorLevels).SUCCEEDED && colorLevels > 0
+            && device->CheckMultisampleQualityLevels(DXGI_FORMAT_D32_FLOAT, 2, &depthLevels).SUCCEEDED && depthLevels > 0;
+        maxSampleCountHdr = device->CheckMultisampleQualityLevels(DXGI_FORMAT_R16G16B16A16_FLOAT, 8, &colorLevels).SUCCEEDED && colorLevels > 0
+            && device->CheckMultisampleQualityLevels(DXGI_FORMAT_D32_FLOAT, 8, &depthLevels).SUCCEEDED && depthLevels > 0 ? 8u : 4u;
 
         var cbDesc = new D3D11_BUFFER_DESC
         {
@@ -417,6 +425,9 @@ internal sealed unsafe class Renderer : IDisposable
         blendDesc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ZERO;
         blendDesc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
         fixed (ID3D11BlendState** out_ = &compositeBlend) Check(device->CreateBlendState(&blendDesc, out_), "CreateBlendState(composite)");
+        // HDR scene buffer composite: premultiplied RGB blend while preserving the scene target's alpha channel untouched.
+        blendDesc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ONE;
+        fixed (ID3D11BlendState** out_ = &compositeBlendHdr) Check(device->CreateBlendState(&blendDesc, out_), "CreateBlendState(composite hdr)");
         // Overlaid: PSOverlaid draws every hidden layer of the item without a depth test; MAX keeps the nearest (1 / depth).
         blendDesc.RenderTarget[0].BlendOp = blendDesc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP.D3D11_BLEND_OP_MAX;
         blendDesc.RenderTarget[0].DestBlend = blendDesc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ONE;
@@ -759,9 +770,10 @@ internal sealed unsafe class Renderer : IDisposable
         if (draws.Count == 0) return;
         D3D11_TEXTURE2D_DESC bbDesc;
         backBuffer->GetDesc(&bbDesc);
-        var samples = ResolveSampleCount(cfg.EffectiveMsaaSamples());
-        if (samples != sampleCount) (sampleCount, ownDepthW) = (samples, 0); // remakes the fur targets
-        EnsureTargets(bbDesc);
+        var isHdrTarget = bbDesc.Format is DXGI_FORMAT_R16G16B16A16_FLOAT or DXGI_FORMAT_R11G11B10_FLOAT;
+        var samples = ResolveSampleCount(cfg.EffectiveMsaaSamples(), isHdrTarget);
+        if (samples != sampleCount || isHdrTarget != ownTargetHdr) (sampleCount, ownDepthW) = (samples, 0); // remakes the fur targets
+        EnsureTargets(bbDesc, isHdrTarget);
         var reverse = IsReverseZ(proj);
         EnsureDepthState(reverse);
         if (cfg.SceneLighting > 0 && EnsureSceneCopy(bbDesc))
@@ -788,7 +800,7 @@ internal sealed unsafe class Renderer : IDisposable
             MinPixelWidth = cfg.MinPixelWidth,
             ViewportSize = new Vector2(bbDesc.Width, bbDesc.Height),
             SceneJitter = new Vector2(jitter.X * bbDesc.Width * 0.5f, -jitter.Y * bbDesc.Height * 0.5f), // clip space -> pixels (y down)
-            FurStyle = isWall ? 1u : 0u,
+            FurStyle = (isWall ? 1u : 0u) | (isHdrTarget ? 2u : 0u),
             WallPileScale = wallPileScale,
             SurfaceLightWidth = SurfaceLightSide(bbDesc.Width),
             SurfaceLightHeight = SurfaceLightSide(bbDesc.Height),
@@ -1115,8 +1127,9 @@ internal sealed unsafe class Renderer : IDisposable
         (argsItems[querySlot], argsTotal[querySlot]) = (draws.Count, strandInstances);
 
         // Resolve the fur layer (or copy when MSAA is off), blend it with the last frames' (PSTemporal) and that over the frame.
+        var layerFormat = isHdrTarget ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM;
         if (sampleCount > 1)
-            ctx->ResolveSubresource((ID3D11Resource*)furResolved, 0, (ID3D11Resource*)furColor, 0, DXGI_FORMAT_R8G8B8A8_UNORM);
+            ctx->ResolveSubresource((ID3D11Resource*)furResolved, 0, (ID3D11Resource*)furColor, 0, layerFormat);
         else
             ctx->CopyResource((ID3D11Resource*)furResolved, (ID3D11Resource*)furColor);
 #if DEV_TOOLS
@@ -1151,7 +1164,7 @@ internal sealed unsafe class Renderer : IDisposable
         fixed (ID3D11RenderTargetView** out_ = &rtv) Check(device->CreateRenderTargetView((ID3D11Resource*)backBuffer, null, out_), "CreateRenderTargetView");
         var target = rtv;
         ctx->OMSetRenderTargets(1, &target, null);
-        ctx->OMSetBlendState(compositeBlend, blendFactor, 0xFFFFFFFF);
+        ctx->OMSetBlendState(isHdrTarget ? compositeBlendHdr : compositeBlend, blendFactor, 0xFFFFFFFF);
         ctx->PSSetShader(psComposite, null, 0);
         ctx->PSSetShaderResources(7, 1, &historySrv); // PSDepth below reads it too
         ctx->Draw(3, 0);
@@ -1299,17 +1312,17 @@ internal sealed unsafe class Renderer : IDisposable
         Release(ref overlaidSrv); Release(ref overlaidRtv); Release(ref overlaid);
     }
 
-    private uint ResolveSampleCount(int requested)
+    private uint ResolveSampleCount(int requested, bool hdr)
     {
         if (requested <= 1) return csSeen1x != null && psTemporal1x != null && psDepth1x != null ? 1u : 4u;
-        if (requested <= 2 && supports2x) return 2u;
+        if (requested <= 2 && (hdr ? supports2xHdr : supports2x)) return 2u;
         if (requested <= 4) return 4u;
-        return maxSampleCount;
+        return hdr ? maxSampleCountHdr : maxSampleCount;
     }
 
-    private void EnsureTargets(D3D11_TEXTURE2D_DESC bbDesc)
+    private void EnsureTargets(D3D11_TEXTURE2D_DESC bbDesc, bool isHdr)
     {
-        if (ownDepth != null && ownDepthW == bbDesc.Width && ownDepthH == bbDesc.Height) return;
+        if (ownDepth != null && ownDepthW == bbDesc.Width && ownDepthH == bbDesc.Height && ownTargetHdr == isHdr) return;
         Release(ref ownDepthSrv); Release(ref ownDepthDsv); Release(ref ownDepth);
         Release(ref furColorRtv); Release(ref furColor);
         Release(ref furResolvedSrv); Release(ref furResolved);
@@ -1340,13 +1353,14 @@ internal sealed unsafe class Renderer : IDisposable
         };
         if (sampleCount == 1) ownSrvDesc.Texture2D.MipLevels = 1;
         fixed (ID3D11ShaderResourceView** out_ = &ownDepthSrv) Check(device->CreateShaderResourceView((ID3D11Resource*)ownDepth, &ownSrvDesc, out_), "CreateShaderResourceView(depth)");
-        desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        var layerFormat = isHdr ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM;
+        desc.Format = layerFormat;
         desc.BindFlags = (uint)D3D11_BIND_RENDER_TARGET;
         Check(MakeTexture(desc, out furColor, out furColorRtv, out _), "MakeTexture(fur layer)");
         desc.Format = DXGI_FORMAT_R16G16_FLOAT;
         desc.BindFlags = (uint)(D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE);
         Check(MakeTexture(desc, out motion, out motionRtv, out motionSrv), "MakeTexture(motion)");
-        desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        desc.Format = layerFormat;
         desc.SampleDesc.Count = 1;
         desc.BindFlags = (uint)D3D11_BIND_SHADER_RESOURCE;
         Check(MakeTexture(desc, out furResolved, out _, out furResolvedSrv), "MakeTexture(fur resolve)");
@@ -1356,6 +1370,7 @@ internal sealed unsafe class Renderer : IDisposable
         Check(MakeTexture(desc, out history1, out historyRtv1, out historySrv1), "MakeTexture(history)");
         ownDepthW = bbDesc.Width;
         ownDepthH = bbDesc.Height;
+        ownTargetHdr = isHdr;
     }
 
     private void ReleaseHistory()
@@ -1606,7 +1621,7 @@ internal sealed unsafe class Renderer : IDisposable
         ReleaseHiZ();
         ReleaseDrawArgs();
         Release(ref bonesSrv); Release(ref bones);
-        Release(ref blend); Release(ref compositeBlend); Release(ref maxBlend); Release(ref raster); Release(ref depthState); Release(ref depthWriteState);
+        Release(ref blend); Release(ref compositeBlend); Release(ref compositeBlendHdr); Release(ref maxBlend); Release(ref raster); Release(ref depthState); Release(ref depthWriteState);
         Release(ref ownDepthSrv); Release(ref ownDepthDsv); Release(ref ownDepth); Release(ref sceneDepthDsv);
         Release(ref furColorRtv); Release(ref furColor);
         Release(ref furResolvedSrv); Release(ref furResolved);

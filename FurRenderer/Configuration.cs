@@ -121,6 +121,12 @@ public sealed class Configuration : IPluginConfiguration
     /// the scene-depth binds: after the scene is composited, before nameplates/UI), 0 = at Present (over the UI).
     /// </summary>
     public int BackBufferBind { get; set; } = -1;
+    /// <summary>
+    /// Draw inside the game's HDR scene buffer right after opaque deferred lighting (before transparent meshes, spell VFX,
+    /// water refraction, bloom, tone-mapping, and nameplates) so fur integrates with the environment. Falls back to the
+    /// back-buffer pass when unavailable or when Draw over the UI is enabled.
+    /// </summary>
+    public bool DrawBeforeEffects { get; set; } = true;
     public float DepthBiasMeters { get; set; } = 0.01f;
     public bool TemporalDither { get; set; }
     /// <summary>Draw strands opaque magenta, ignoring opacity, to check placement.</summary>

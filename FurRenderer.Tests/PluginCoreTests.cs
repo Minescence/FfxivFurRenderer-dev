@@ -234,6 +234,22 @@ public sealed class PluginCoreTests
     }
 
     [Fact]
+    public void DrawBeforeEffects_defaults_on_and_survives_preset_changes_and_json_roundtrip()
+    {
+        var cfg = new Configuration();
+        Assert.True(cfg.DrawBeforeEffects);
+
+        cfg.DrawBeforeEffects = false;
+        FurPresets.Wall10.ApplyTo(cfg);
+        Assert.False(cfg.DrawBeforeEffects);
+        FurPresets.Classic.ApplyTo(cfg);
+        Assert.False(cfg.DrawBeforeEffects);
+
+        var roundTrip = JsonConvert.DeserializeObject<Configuration>(JsonConvert.SerializeObject(cfg))!;
+        Assert.False(roundTrip.DrawBeforeEffects);
+    }
+
+    [Fact]
     public void FurAsset_rejects_bad_magic_and_unsupported_version()
     {
         var tmp = Path.GetTempFileName();

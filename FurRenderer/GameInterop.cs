@@ -249,6 +249,32 @@ internal sealed unsafe class GameInterop : IDisposable
         return true;
     }
 
+    /// <summary>
+    /// Main HDR scene colour buffer (RenderTargetManager+0x068, right after LightSpecular and before DepthStencil) used after
+    /// opaque deferred lighting and before transparent meshes, spell VFX, water/fog refraction, bloom, tone-mapping, and UI.
+    /// Validated by format and dimensions matching DepthStencil so a struct offset shift safely falls back to the back buffer.
+    /// </summary>
+    public static bool TryGetHdrSceneTarget(RenderTargetManager* rtm, out Texture* hdrScene)
+    {
+        hdrScene = null;
+        const int hdrSceneOffset = 0x068;
+        if (rtm == null || sizeof(RenderTargetManager) < hdrSceneOffset + sizeof(nint)
+            || rtm->DepthStencil == null || rtm->DepthStencil->D3D11Texture2D == null)
+            return false;
+        var candidate = *(Texture**)((byte*)rtm + hdrSceneOffset);
+        if (candidate == null || candidate->D3D11Texture2D == null)
+            return false;
+        D3D11_TEXTURE2D_DESC cDesc, dDesc;
+        ((ID3D11Texture2D*)candidate->D3D11Texture2D)->GetDesc(&cDesc);
+        ((ID3D11Texture2D*)rtm->DepthStencil->D3D11Texture2D)->GetDesc(&dDesc);
+        if (cDesc.SampleDesc.Count != 1 || cDesc.Width != dDesc.Width || cDesc.Height != dDesc.Height)
+            return false;
+        if (cDesc.Format is not (DXGI_FORMAT.DXGI_FORMAT_R16G16B16A16_FLOAT or DXGI_FORMAT.DXGI_FORMAT_R11G11B10_FLOAT))
+            return false;
+        hdrScene = candidate;
+        return true;
+    }
+
     /// <summary>World->view and view->clip of the camera that rendered the current scene (normal and GPose).</summary>
     /// <remarks>
     /// Source: Graphics.Scene.CameraManager.CurrentCamera->RenderCamera (Render.Camera). View is ViewMatrix with M44 forced to 1
@@ -258,10 +284,11 @@ internal sealed unsafe class GameInterop : IDisposable
     /// </remarks>
     /// <param name="jitter">How far the game moves this frame's scene from <paramref name="projection"/>, in clip-space x and y:
     /// the sub-pixel offset of temporal anti-aliasing and upscalers (DLAA, DLSS, FSR), which its depth buffer carries. Zero without.</param>
-    public bool TryGetCamera(out Matrix4x4 view, out Matrix4x4 projection, out Vector2 jitter)
+    public bool TryGetCamera(out Matrix4x4 view, out Matrix4x4 projection, out Matrix4x4 jitteredProjection, out Vector2 jitter)
     {
         view = Matrix4x4.Identity;
         projection = Matrix4x4.Identity;
+        jitteredProjection = Matrix4x4.Identity;
         jitter = Vector2.Zero;
 
         var manager = FFXIVClientStructs.FFXIV.Client.Graphics.Scene.CameraManager.Instance();
@@ -286,6 +313,7 @@ internal sealed unsafe class GameInterop : IDisposable
         jitter = plain.W > 0 && shifted.W > 0 ? new Vector2(shifted.X / shifted.W - plain.X / plain.W, shifted.Y / shifted.W - plain.Y / plain.W) : Vector2.Zero;
         if (!(MathF.Abs(jitter.X) < 0.01f && MathF.Abs(jitter.Y) < 0.01f)) // not a sub-pixel offset (NaN, or unset in some mode)
             jitter = Vector2.Zero;
+        jitteredProjection = jitter != Vector2.Zero ? render->ProjectionMatrix2 : projection;
         return true;
     }
 

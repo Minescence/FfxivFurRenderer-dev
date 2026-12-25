@@ -92,7 +92,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
         public bool Gpose;
         public readonly List<ItemDraw> Items = [];
         public int Growing, Bones, MissingBones;
-        public Matrix4x4 View, Proj;
+        public Matrix4x4 View, Proj, ProjJittered;
         public Vector2 Jitter;
     }
     private bool windowOpen;
@@ -214,6 +214,9 @@ public sealed unsafe class Plugin : IDalamudPlugin
     private volatile bool detourFailed;
     private bool DrawAtPresent => config.BackBufferBind == 0 || setTargetHook == null || detourFailed;
     private bool sawDepthBind;
+    private bool sawLighting;
+    private bool sawHdrAfterLighting;
+    private bool drewHdrThisFrame;
 
     // Present runs after all of the frame's render commands: close out the per-frame bind counter and trace here.
     private void OnDraw()
@@ -257,7 +260,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
         }
 #endif
 
-        if (DrawAtPresent) SafeRenderFur(null);
+        if (DrawAtPresent) SafeRenderFur(null, isHdrScene: false);
         // Poses and camera for the frame the render thread draws next, taken after the game's Tick. Reading them live on the
         // render thread raced the animation update (one-frame T-poses). Taking them at Framework.Update raced the render thread
         // itself, which starts on the previous Tick's frame as Present returns: about one frame in nine drew with the camera
@@ -333,12 +336,47 @@ public sealed unsafe class Plugin : IDalamudPlugin
             if (!DrawAtPresent) ReleaseRetired();
             var rtm = RenderTargetManager.Instance();
             var rt = command->RenderTargets[0].Value;
+            if (rtm != null && rt != null)
+            {
+                var isSceneDepth = command->DepthBuffer != null && (command->DepthBuffer == rtm->DepthStencil || command->DepthBuffer == rtm->SwapChainDepthStencil);
+                if (rt == rtm->GBuffers[0].Value && isSceneDepth)
+                {
+                    // Start of a new frame's opaque GBuffer pass: reset per-frame pass markers.
+                    sawLighting = false;
+                    sawHdrAfterLighting = false;
+                    drewHdrThisFrame = false;
+                    sawDepthBind = false;
+                }
+                else
+                {
+                    var lightDiffuse = *(Texture**)((byte*)rtm + 0x058);
+                    var semiLightDiffuse = *(Texture**)((byte*)rtm + 0x0D0);
+                    if (rt == lightDiffuse || rt == rtm->SemitransparentGBuffers[0].Value || rt == semiLightDiffuse)
+                        sawLighting = true;
+
+                    if (config.DrawBeforeEffects && !DrawAtPresent && sawLighting && !drewHdrThisFrame
+                        && GameInterop.TryGetHdrSceneTarget(rtm, out var hdrScene))
+                    {
+                        if (rt == hdrScene && isSceneDepth)
+                        {
+                            sawHdrAfterLighting = true;
+                        }
+                        else if (sawHdrAfterLighting && (rt != hdrScene || command->DepthBuffer == null))
+                        {
+                            // Opaque deferred lighting composite into RTM+0x068 just completed; inject fur before
+                            // transparents, spell VFX, underwater fog/refraction, bloom, tone-mapping, and nameplates.
+                            sawHdrAfterLighting = false;
+                            drewHdrThisFrame = true;
+                            Interlocked.Increment(ref triggersWindow);
+                            SafeRenderFur((ID3D11Texture2D*)hdrScene->D3D11Texture2D, isHdrScene: true);
+                        }
+                    }
+                }
+            }
             // Some frames are drawn into ToneAdjustSource and only copied to the back buffer at the very end (trace 2026-11-04);
             // missing those left roughly every fourth frame without fur (flashing).
             var isBackBuffer = rtm != null && rt != null && (rt == rtm->SwapChainBackBuffer || rt == rtm->ToneAdjustSource);
-            // Auto: draw just before the first UI bind (back buffer without depth) that follows the scene-depth binds. Traces
-            // (2026-11-04) show binds 1 composite, 2-3 with DepthStencil, 4-5 UI; with the camera close the game draws over
-            // bind 2's contents, so drawing right after bind 2 was hidden.
+            // Auto LDR fallback (and pre-UI capture point when HDR drew earlier): right before the first UI bind following scene depth.
             if (isBackBuffer && !DrawAtPresent) // any non-zero BackBufferBind: auto
             {
                 if (command->DepthBuffer != null) { sawDepthBind = true; Interlocked.Increment(ref depthBindsWindow); }
@@ -346,8 +384,18 @@ public sealed unsafe class Plugin : IDalamudPlugin
                 if (command->DepthBuffer == null && sawDepthBind)
                 {
                     sawDepthBind = false;
-                    Interlocked.Increment(ref triggersWindow);
-                    SafeRenderFur((ID3D11Texture2D*)rt->D3D11Texture2D);
+                    if (!drewHdrThisFrame)
+                    {
+                        Interlocked.Increment(ref triggersWindow);
+                        SafeRenderFur((ID3D11Texture2D*)rt->D3D11Texture2D, isHdrScene: false);
+                    }
+#if DEV_TOOLS
+                    else if (debugCapture != null && interop.TryGetDevice(out _, out var capCtx))
+                    {
+                        ID3D11Texture2D* depthTex = rtm->DepthStencil != null ? (ID3D11Texture2D*)rtm->DepthStencil->D3D11Texture2D : null;
+                        debugCapture.OnFurDrawn(capCtx, (ID3D11Texture2D*)rt->D3D11Texture2D, depthTex);
+                    }
+#endif
                 }
             }
         }
@@ -364,7 +412,20 @@ public sealed unsafe class Plugin : IDalamudPlugin
             var isBackBuffer = rtm != null && rt != null && rt == rtm->SwapChainBackBuffer;
             var bindNumber = isBackBuffer ? Interlocked.Increment(ref backBufferBinds) : 0;
 #if DEV_TOOLS
-            if (trace != null) lock (diagLock) trace?.Add($"{trace.Count}: rt0 {Describe(rt, rtm)} depth {Describe(command->DepthBuffer, rtm)}{(isBackBuffer ? $"  <= back buffer bind {bindNumber}" : "")}");
+            if (trace != null)
+            {
+                lock (diagLock)
+                {
+                    if (trace != null)
+                    {
+                        var extras = "";
+                        for (var k = 1; k < 4; k++)
+                            if (command->RenderTargets[k].Value != null)
+                                extras += $" rt{k} {Describe(command->RenderTargets[k].Value, rtm)}";
+                        trace.Add($"{trace.Count}: rt0 {Describe(rt, rtm)}{extras} depth {Describe(command->DepthBuffer, rtm)}{(isBackBuffer ? $"  <= back buffer bind {bindNumber}" : "")}");
+                    }
+                }
+            }
 #endif
         }
         catch (Exception ex)
@@ -386,19 +447,42 @@ public sealed unsafe class Plugin : IDalamudPlugin
     private static string Describe(Texture* t, RenderTargetManager* rtm)
     {
         if (t == null) return "null";
-        if (rtm != null && t == rtm->SwapChainBackBuffer) return "BackBuffer";
-        if (rtm != null && t == rtm->ToneAdjustSource) return "ToneAdjustSource";
-        if (rtm != null && t == rtm->DepthStencil) return "DepthStencil";
-        return $"0x{(nint)t:X}({t->ActualWidth}x{t->ActualHeight})";
+        var fmt = "";
+        if (t->D3D11Texture2D != null)
+        {
+            D3D11_TEXTURE2D_DESC desc;
+            ((ID3D11Texture2D*)t->D3D11Texture2D)->GetDesc(&desc);
+            fmt = $",{desc.Format.ToString().Replace("DXGI_FORMAT_", "")}";
+        }
+        var size = $"({t->ActualWidth}x{t->ActualHeight}{fmt})";
+        if (rtm == null) return $"0x{(nint)t:X}{size}";
+        if (t == rtm->SwapChainBackBuffer) return $"BackBuffer{size}";
+        if (t == rtm->SwapChainDepthStencil) return $"SwapChainDepth{size}";
+        if (t == rtm->ToneAdjustSource) return $"ToneAdjustSource{size}";
+        if (t == rtm->DepthStencil) return $"DepthStencil{size}";
+        if (t == rtm->ViewPosition) return $"ViewPosition{size}";
+        if (t == rtm->Velocity) return $"Velocity{size}";
+        if (t == rtm->DepthOfFieldSource0) return $"DofSource0{size}";
+        if (t == rtm->DepthOfFieldSource1) return $"DofSource1{size}";
+        if (t == rtm->DepthHistory0) return $"DepthHistory0{size}";
+        if (t == rtm->DepthHistory1) return $"DepthHistory1{size}";
+        for (var i = 0; i < 5; i++) if (t == rtm->GBuffers[i].Value) return $"GBuffer[{i}]{size}";
+        for (var i = 0; i < 5; i++) if (t == rtm->SemitransparentGBuffers[i].Value) return $"SemiGBuffer[{i}]{size}";
+        // Fallback: scan RenderTargetManager Texture* slots to report exact byte offset.
+        var basePtr = (byte*)rtm;
+        for (var off = 0x20; off <= 0x698; off += 8)
+            if (*(Texture**)(basePtr + off) == t)
+                return $"RTM+0x{off:X3}{size}";
+        return $"0x{(nint)t:X}{size}";
     }
 #endif
 
-    // boundTarget: the D3D texture behind the game's bound kernel back buffer (hook mode), or null to use the swap chain's.
-    private void SafeRenderFur(ID3D11Texture2D* boundTarget)
+    // boundTarget: the D3D texture behind the game's bound kernel target (hook mode), or null to use the swap chain's.
+    private void SafeRenderFur(ID3D11Texture2D* boundTarget, bool isHdrScene)
     {
         try
         {
-            RenderFur(boundTarget);
+            RenderFur(boundTarget, isHdrScene);
         }
         catch (Exception ex)
         {
@@ -450,7 +534,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
         if (config.OnlyInGpose && !snap.Gpose) { snap.Skip = "waiting for GPose"; return; }
         var character = interop.GetTargetCharacterBase();
         if (character == 0) { snap.Skip = "no target character"; return; }
-        if (!interop.TryGetCamera(out snap.View, out snap.Proj, out snap.Jitter)) { snap.Skip = "camera unavailable"; return; }
+        if (!interop.TryGetCamera(out snap.View, out snap.Proj, out snap.ProjJittered, out snap.Jitter)) { snap.Skip = "camera unavailable"; return; }
         Diag("camera", $"StandardZ-derived reverseZ {interop.LastCameraReverseZ}; proj row3 {snap.Proj.M31:G4} {snap.Proj.M32:G4} {snap.Proj.M33:G4} {snap.Proj.M34:G4}; row4 {snap.Proj.M41:G4} {snap.Proj.M42:G4} {snap.Proj.M43:G4} {snap.Proj.M44:G4}");
         AddCharacter(snap, character, interop.GetTargetObjectIndex(), "");
         // Others' items by object index, not draw object: a sync plugin applying someone's mods redraws them.
@@ -680,7 +764,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
         while (releasedTextures.TryDequeue(out var texture)) ((ID3D11ShaderResourceView*)texture)->Release();
     }
 
-    private void RenderFur(ID3D11Texture2D* boundTarget)
+    private void RenderFur(ID3D11Texture2D* boundTarget, bool isHdrScene)
     {
         ReleaseRetired(); // before reading the snapshot: see OnDraw
         if (!config.Enabled) { status = "disabled"; return; }
@@ -750,11 +834,18 @@ public sealed unsafe class Plugin : IDalamudPlugin
             drawnStrands += (int)(buffers.StrandCount * itemDensity);
         }
         if (draws.Count == 0) { status = snap.Growing > 0 ? "growing fur" : "waiting for fur"; return; }
-        var (view, proj) = (snap.View, snap.Proj);
+        // In the HDR scene buffer (pre-upscale/pre-TAA), opaque geometry and DepthStencil carry ProjectionMatrix2's jitter.
+        // Using the same jittered projection aligns fur 1:1 with DepthStencil (zero relative jitter) and feeds DLAA/DLSS/FSR.
+        var (view, proj) = (snap.View, isHdrScene ? snap.ProjJittered : snap.Proj);
+        var jitter = isHdrScene ? Vector2.Zero : snap.Jitter;
         if (!interop.TryGetBackBuffer(out var backBuffer)) { status = "no back buffer"; return; }
         if (boundTarget != null)
         {
-            Diag("target", boundTarget == backBuffer ? "bound kernel back buffer == swap chain buffer 0" : $"bound kernel back buffer 0x{(nint)boundTarget:X} != swap chain buffer 0 0x{(nint)backBuffer:X}; drawing into the bound one");
+            Diag("target", isHdrScene
+                ? $"HDR scene target 0x{(nint)boundTarget:X} (pre-VFX/post-process)"
+                : boundTarget == backBuffer
+                    ? "bound kernel back buffer == swap chain buffer 0"
+                    : $"bound kernel back buffer 0x{(nint)boundTarget:X} != swap chain buffer 0 0x{(nint)backBuffer:X}; drawing into the bound one");
             backBuffer->Release();
             backBuffer = boundTarget;
             backBuffer->AddRef();
@@ -773,11 +864,11 @@ public sealed unsafe class Plugin : IDalamudPlugin
             ReplayCapture? replay = null;
             if (debugCapture?.TakeReplay() is { } replayDir)
             {
-                try { replay = ReplayCapture.Before(replayDir, context, backBuffer, depth, albedo, new Vector2(dw, dh), draws, drawSources, view, proj, snap.Jitter, config.ChildCount, renderer.FrameIndex, config); }
+                try { replay = ReplayCapture.Before(replayDir, context, backBuffer, depth, albedo, new Vector2(dw, dh), draws, drawSources, view, proj, jitter, config.ChildCount, renderer.FrameIndex, config); }
                 catch (Exception ex) when (ex is InvalidOperationException or NotSupportedException or IOException or UnauthorizedAccessException) { debugCapture.ReplayDone("replay failed: " + ex.Message); }
             }
 #endif
-            renderer.Draw(context, backBuffer, depth, albedo, new Vector2(dw, dh), draws, view, proj, snap.Jitter, gameLight, config.ChildCount, config);
+            renderer.Draw(context, backBuffer, depth, albedo, new Vector2(dw, dh), draws, view, proj, jitter, gameLight, config.ChildCount, config);
             Interlocked.Increment(ref furDraws);
 #if DEV_TOOLS
             if (replay != null)
@@ -788,7 +879,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
                 debugCapture!.ReplayDone(result);
             }
             lastFurTarget = (nint)backBuffer;
-            if (debugCapture != null)
+            if (debugCapture != null && !isHdrScene)
             {
                 ID3D11Resource* depthTexture = null;
                 if (depth != null) depth->GetResource(&depthTexture);
@@ -1332,6 +1423,9 @@ public sealed unsafe class Plugin : IDalamudPlugin
                 changed |= DisabledIf(!config.UseSceneDepth, () =>
                     Slider("Root depth tolerance", () => config.DepthBiasMeters, v => config.DepthBiasMeters = v, d.DepthBiasMeters, 0f, 0.1f,
                         "Raise if fur roots flicker or vanish against the item's own surface. Too high: fur shows through things in front of it.", 1, " cm", 100f));
+                changed |= DisabledIf(config.BackBufferBind == 0, () =>
+                    Check("Draw inside scene (under VFX & nameplates)", () => config.DrawBeforeEffects, v => config.DrawBeforeEffects = v, d.DrawBeforeEffects,
+                        "Draws fur into the game's HDR scene buffer before transparent surfaces, spell VFX, water/refraction, bloom, tone-mapping, and nameplates so fur blends naturally into the environment."));
                 changed |= Check("Draw over the UI", () => config.BackBufferBind == 0, v => config.BackBufferBind = v ? 0 : -1, d.BackBufferBind == 0,
                     "Draw the fur last, over the game's UI, instead of under it. Turn on only if fur flickers or is missing with other overlay or ReShade plugins.");
                 if (!isWall)
