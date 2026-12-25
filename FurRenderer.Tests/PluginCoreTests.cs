@@ -142,6 +142,84 @@ public sealed class PluginCoreTests
     }
 
     [Fact]
+    public void UserPresets_support_create_apply_update_rename_delete_hide_and_reorder_with_defaults()
+    {
+        var cfg = new Configuration
+        {
+            Enabled = false,
+            Msaa8 = true,
+            FurTexturePaths = ["chara/common/texture/minamotohikari/fur_diff.tex"],
+        };
+
+        // Create a custom Wall Fur 16% preset.
+        FurPresets.Wall10.ApplyTo(cfg);
+        cfg.WallPileScale = 0.16f;
+        cfg.WidthScale = 1.15f;
+        cfg.RecolorUndyed = false;
+        var saved = FurPresets.SaveUserPreset(cfg, "  Cozy Pink  ", "Short soft pink");
+        Assert.NotNull(saved);
+        Assert.Equal("Cozy Pink", saved.Name);
+        Assert.Null(FurPresets.SaveUserPreset(cfg, "   ")); // blank name rejected
+
+        // Create a second custom Classic preset.
+        FurPresets.Classic.ApplyTo(cfg);
+        cfg.LengthScale = 1.85f;
+        cfg.Exposure = 1.9f;
+        Assert.NotNull(FurPresets.SaveUserPreset(cfg, "Fluffy Classic"));
+
+        // Move defaults to bottom: user presets come first, defaults stay available at the end.
+        FurPresets.MoveDefaultsToEnd(cfg);
+        var entries = FurPresets.BuildEntries(cfg);
+        Assert.Equal(["Cozy Pink", "Fluffy Classic", "Wall Fur 10%", "Wall Fur 25%", "Classic"], entries.Select(e => e.Name));
+
+        // Hide all default presets from the quick bar, verify only user presets remain visible.
+        FurPresets.SetAllBuiltInsHidden(cfg, true);
+        Assert.False(FurPresets.AnyBuiltInVisible(cfg));
+        Assert.True(FurPresets.AnyBuiltInHidden(cfg));
+        var visible = FurPresets.BuildEntries(cfg).Where(e => !e.Hidden).Select(e => e.Name).ToArray();
+        Assert.Equal(["Cozy Pink", "Fluffy Classic"], visible);
+
+        // Apply custom Wall preset and verify system settings stay intact while look switches cleanly.
+        var cozyEntry = FurPresets.BuildEntries(cfg).Single(e => e.Name == "Cozy Pink");
+        FurPresets.Apply(cfg, cozyEntry);
+        Assert.Equal(FurStyle.WallFur, cfg.Style);
+        Assert.Equal(0.16f, cfg.WallPileScale);
+        Assert.Equal(1.15f, cfg.WidthScale);
+        Assert.False(cfg.RecolorUndyed);
+        Assert.False(cfg.Enabled);
+        Assert.True(cfg.Msaa8);
+        Assert.Single(cfg.FurTexturePaths);
+        Assert.Equal("Cozy Pink", FurPresets.ActiveEntry(cfg)?.Name);
+
+        // Update preset with new pile length.
+        cfg.WallPileScale = 0.19f;
+        Assert.Null(FurPresets.ActiveEntry(cfg));
+        Assert.True(FurPresets.UpdateUserPreset(cfg, "cozy pink"));
+        Assert.Equal("Cozy Pink", FurPresets.ActiveEntry(cfg)?.Name);
+
+        // Reorder presets and rename while preserving position & hidden state.
+        Assert.True(FurPresets.Move(cfg, FurPresets.UserKey("Fluffy Classic"), -1));
+        Assert.Equal(["Fluffy Classic", "Cozy Pink"], FurPresets.BuildEntries(cfg).Where(e => !e.Hidden).Select(e => e.Name));
+        Assert.False(FurPresets.RenameUserPreset(cfg, "Cozy Pink", "fluffy classic")); // collision rejected
+        Assert.True(FurPresets.RenameUserPreset(cfg, "Cozy Pink", "Sakura 19%"));
+        Assert.Equal(["Fluffy Classic", "Sakura 19%"], FurPresets.BuildEntries(cfg).Where(e => !e.Hidden).Select(e => e.Name));
+
+        // JSON round-trip preserves UserPresets, HiddenPresets, and PresetOrder.
+        var roundTrip = JsonConvert.DeserializeObject<Configuration>(JsonConvert.SerializeObject(cfg))!;
+        Assert.Equal(["Fluffy Classic", "Sakura 19%"], FurPresets.BuildEntries(roundTrip).Where(e => !e.Hidden).Select(e => e.Name));
+        Assert.Equal("Sakura 19%", FurPresets.ActiveEntry(roundTrip)?.Name);
+
+        // Unhide defaults, delete custom preset, and reset order.
+        FurPresets.SetAllBuiltInsHidden(roundTrip, false);
+        Assert.True(FurPresets.AnyBuiltInVisible(roundTrip));
+        Assert.False(FurPresets.AnyBuiltInHidden(roundTrip));
+        Assert.True(FurPresets.DeleteUserPreset(roundTrip, "Sakura 19%"));
+        Assert.DoesNotContain(FurPresets.BuildEntries(roundTrip), e => e.Name == "Sakura 19%");
+        FurPresets.ResetOrder(roundTrip);
+        Assert.Equal(["Wall Fur 10%", "Wall Fur 25%", "Classic", "Fluffy Classic"], FurPresets.BuildEntries(roundTrip).Select(e => e.Name));
+    }
+
+    [Fact]
     public void FurAsset_rejects_bad_magic_and_unsupported_version()
     {
         var tmp = Path.GetTempFileName();

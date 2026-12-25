@@ -836,18 +836,25 @@ public sealed unsafe class Plugin : IDalamudPlugin
     }
 
     private string newPath = "";
+    private string popupPresetName = "";
+    private string popupPresetNote = "";
+    private string newPresetName = "";
+    private string newPresetNote = "";
+    private string renamingFrom = "";
+    private string renameBuffer = "";
+    private bool openRenamePopup;
     private static readonly string[] StyleNames = ["Classic", "Wall Fur"];
 
     private void DrawWindow()
     {
-        ImGui.SetNextWindowSize(new Vector2(460, 560), ImGuiCond.FirstUseEver);
+        ImGui.SetNextWindowSize(new Vector2(480, 580), ImGuiCond.FirstUseEver);
         if (!ImGui.Begin("Fur Renderer", ref windowOpen)) { ImGui.End(); return; }
         var changed = false;
         var pathsChanged = false;
         var d = Defaults;
         var isWall = config.Style == FurStyle.WallFur;
 
-        // Header: live status, GPU cost, master toggle, and one-click presets.
+        // Header: live status, GPU cost, master toggle, and preset dropdown + quick save.
         ImGui.TextWrapped(status);
         ImGui.BeginDisabled(); // greyed; TextUnformatted because these hold '%'
         if (renderer is { PerfInfo: { Length: > 0 } perf }) ImGui.TextUnformatted(perf);
@@ -855,27 +862,88 @@ public sealed unsafe class Plugin : IDalamudPlugin
         ImGui.EndDisabled();
         ImGui.Separator();
 
-        changed |= Check("Enabled", () => config.Enabled, v => config.Enabled = v, d.Enabled, "Turn the fur on or off.");
-        var activePreset = FurPresets.ActivePreset(config);
-        ImGui.SameLine(0, 16);
-        ImGui.BeginDisabled();
-        ImGui.TextUnformatted($"Preset: {activePreset?.Name ?? "Custom"}");
-        ImGui.EndDisabled();
+        var entries = FurPresets.BuildEntries(config);
+        var activeEntry = FurPresets.ActiveEntry(config);
+        var visibleEntries = entries.Where(e => !e.Hidden).ToList();
+        var style = ImGui.GetStyle();
 
-        for (var i = 0; i < FurPresets.All.Length; i++)
+        changed |= Check("Enabled", () => config.Enabled, v => config.Enabled = v, d.Enabled, "Turn the fur on or off.");
+        ImGui.SameLine(0, 16);
+        ImGui.AlignTextToFramePadding();
+        ImGui.TextUnformatted("Preset");
+        ImGui.SameLine();
+        var saveBtnLabel = "+ Save";
+        var saveBtnWidth = ImGui.CalcTextSize(saveBtnLabel).X + style.FramePadding.X * 2f;
+        var comboWidth = MathF.Max(120f, ImGui.GetContentRegionAvail().X - saveBtnWidth - style.ItemSpacing.X);
+        ImGui.SetNextItemWidth(comboWidth);
+        if (ImGui.BeginCombo("##presetCombo", activeEntry?.Name ?? "Custom"))
         {
-            var preset = FurPresets.All[i];
-            if (i > 0) ImGui.SameLine();
-            var isActive = activePreset == preset;
-            if (isActive) ImGui.PushStyleColor(ImGuiCol.Button, ImGui.GetStyle().Colors[(int)ImGuiCol.ButtonActive]);
-            if (ImGui.Button(preset.Name))
+            if (visibleEntries.Count == 0)
             {
-                preset.ApplyTo(config);
-                changed = true;
+                ImGui.BeginDisabled();
+                ImGui.TextUnformatted("All presets hidden — manage in Presets tab");
+                ImGui.EndDisabled();
             }
-            if (isActive) ImGui.PopStyleColor();
-            if (ImGui.IsItemHovered()) Tooltip(preset.Description);
+            else
+            {
+                foreach (var entry in visibleEntries)
+                {
+                    var isActive = activeEntry.HasValue && string.Equals(activeEntry.Value.Key, entry.Key, StringComparison.OrdinalIgnoreCase);
+                    var label = entry.IsBuiltIn ? $"{entry.Name}  (default)##dd_{entry.Key}" : $"{entry.Name}##dd_{entry.Key}";
+                    if (ImGui.Selectable(label, isActive))
+                    {
+                        FurPresets.Apply(config, entry);
+                        changed = true;
+                    }
+                    if (isActive) ImGui.SetItemDefaultFocus();
+                    if (ImGui.IsItemHovered()) Tooltip(entry.Description);
+                }
+            }
+            ImGui.EndCombo();
         }
+        if (ImGui.IsItemHovered())
+            Tooltip(activeEntry.HasValue
+                ? activeEntry.Value.Description + "\n\nHide or reorder presets in the Presets tab."
+                : "Current settings differ from saved presets. Click '+ Save' or use the Presets tab to save, hide, or reorder presets.");
+
+        ImGui.SameLine();
+        if (ImGui.Button($"{saveBtnLabel}##quickSave"))
+        {
+            popupPresetName = activeEntry is { IsBuiltIn: false } ae ? ae.Name : "";
+            popupPresetNote = activeEntry is { IsBuiltIn: false, User: { } u } ? u.Description : "";
+            ImGui.OpenPopup("SavePresetPopup");
+        }
+        if (ImGui.IsItemHovered()) Tooltip("Save your current look settings as a custom preset.");
+
+        if (ImGui.BeginPopup("SavePresetPopup"))
+        {
+            ImGui.TextUnformatted("Save current settings as preset");
+            ImGui.Separator();
+            if (ImGui.IsWindowAppearing()) ImGui.SetKeyboardFocusHere();
+            ImGui.SetNextItemWidth(240f);
+            var enterSave = ImGui.InputText("Name##popupPresetName", ref popupPresetName, 64, ImGuiInputTextFlags.EnterReturnsTrue);
+            ImGui.SetNextItemWidth(240f);
+            ImGui.InputText("Note##popupPresetNote", ref popupPresetNote, 160);
+            var trimmedPopup = popupPresetName.Trim();
+            var overwriting = trimmedPopup.Length > 0 && FurPresets.FindUserPreset(config, trimmedPopup) != null;
+            if (overwriting)
+            {
+                ImGui.BeginDisabled();
+                ImGui.TextUnformatted($"Overwrites existing preset \"{trimmedPopup}\".");
+                ImGui.EndDisabled();
+            }
+            var clickedSave = DisabledIf(trimmedPopup.Length == 0, () => ImGui.Button(overwriting ? "Overwrite" : "Save"));
+            if ((clickedSave || enterSave) && trimmedPopup.Length > 0)
+            {
+                FurPresets.SaveUserPreset(config, trimmedPopup, popupPresetNote);
+                changed = true;
+                ImGui.CloseCurrentPopup();
+            }
+            ImGui.SameLine();
+            if (ImGui.Button("Cancel")) ImGui.CloseCurrentPopup();
+            ImGui.EndPopup();
+        }
+
         ImGui.Spacing();
 
         if (ImGui.BeginTabBar("FurSettingsTabs"))
@@ -1028,6 +1096,190 @@ public sealed unsafe class Plugin : IDalamudPlugin
                         "The strand cap. Higher: large items keep more of their density, costs more memory and GPU time. Lower: cheaper. Press Enter to apply; the fur then regrows."));
                 changed |= Check("Skip hidden strands", () => config.CullHiddenStrands, v => config.CullHiddenStrands = v, d.CullHiddenStrands,
                     "Don't draw strands you can't see (off screen, behind walls or behind other fur). Looks the same and roughly halves the cost; only turn off to troubleshoot.");
+                ImGui.EndTabItem();
+            }
+
+            if (ImGui.BeginTabItem("Presets"))
+            {
+                Section("Save current settings");
+                ImGui.SetNextItemWidth(160f);
+                var tabEnter = ImGui.InputTextWithHint("##tabPresetName", "Preset name...", ref newPresetName, 64, ImGuiInputTextFlags.EnterReturnsTrue);
+                ImGui.SameLine();
+                ImGui.SetNextItemWidth(155f);
+                ImGui.InputTextWithHint("##tabPresetNote", "Optional note...", ref newPresetNote, 160);
+                ImGui.SameLine();
+                var trimmedTab = newPresetName.Trim();
+                var tabOverwrites = trimmedTab.Length > 0 && FurPresets.FindUserPreset(config, trimmedTab) != null;
+                var tabClicked = DisabledIf(trimmedTab.Length == 0, () => ImGui.Button(tabOverwrites ? "Overwrite##tabSave" : "Save##tabSave"));
+                if ((tabClicked || tabEnter) && trimmedTab.Length > 0)
+                {
+                    FurPresets.SaveUserPreset(config, trimmedTab, newPresetNote);
+                    newPresetName = "";
+                    newPresetNote = "";
+                    changed = true;
+                }
+
+                Section("All presets");
+                ImGui.BeginDisabled();
+                ImGui.TextWrapped("Order controls the preset dropdown above. Hide presets to keep them out of the dropdown, or move defaults out of the way.");
+                ImGui.EndDisabled();
+                ImGui.Spacing();
+
+                var listEntries = FurPresets.BuildEntries(config);
+                var currentActive = FurPresets.ActiveEntry(config);
+                if (ImGui.BeginTable("FurPresetsTable", 4, ImGuiTableFlags.RowBg | ImGuiTableFlags.SizingFixedFit | ImGuiTableFlags.BordersInnerH))
+                {
+                    ImGui.TableSetupColumn("Preset", ImGuiTableColumnFlags.WidthStretch);
+                    ImGui.TableSetupColumn("Order", ImGuiTableColumnFlags.WidthFixed);
+                    ImGui.TableSetupColumn("List", ImGuiTableColumnFlags.WidthFixed);
+                    ImGui.TableSetupColumn("Actions", ImGuiTableColumnFlags.WidthFixed);
+                    ImGui.TableHeadersRow();
+
+                    for (var idx = 0; idx < listEntries.Count; idx++)
+                    {
+                        var entry = listEntries[idx];
+                        ImGui.TableNextRow();
+                        ImGui.PushID(entry.Key);
+
+                        ImGui.TableSetColumnIndex(0);
+                        var isActive = currentActive.HasValue && string.Equals(currentActive.Value.Key, entry.Key, StringComparison.OrdinalIgnoreCase);
+                        ImGui.PushStyleVar(ImGuiStyleVar.ButtonTextAlign, new Vector2(0f, 0.5f));
+                        if (isActive) ImGui.PushStyleColor(ImGuiCol.Button, style.Colors[(int)ImGuiCol.ButtonActive]);
+                        if (entry.Hidden) ImGui.PushStyleColor(ImGuiCol.Text, style.Colors[(int)ImGuiCol.TextDisabled]);
+                        var rowLabel = entry.Hidden ? $"{entry.Name} (hidden)" : entry.Name;
+                        if (ImGui.Button(rowLabel + "##apply", new Vector2(-1f, 0f)))
+                        {
+                            FurPresets.Apply(config, entry);
+                            changed = true;
+                        }
+                        if (entry.Hidden) ImGui.PopStyleColor();
+                        if (isActive) ImGui.PopStyleColor();
+                        ImGui.PopStyleVar();
+                        if (ImGui.IsItemHovered()) Tooltip(entry.Description);
+
+                        ImGui.TableSetColumnIndex(1);
+                        if (DisabledIf(idx == 0, () => ImGui.SmallButton("^##up")))
+                            changed |= FurPresets.Move(config, entry.Key, -1);
+                        if (ImGui.IsItemHovered()) Tooltip("Move higher in the preset dropdown.");
+                        ImGui.SameLine(0, 2);
+                        if (DisabledIf(idx == listEntries.Count - 1, () => ImGui.SmallButton("v##dn")))
+                            changed |= FurPresets.Move(config, entry.Key, +1);
+                        if (ImGui.IsItemHovered()) Tooltip("Move lower in the preset dropdown.");
+
+                        ImGui.TableSetColumnIndex(2);
+                        if (ImGui.SmallButton(entry.Hidden ? "Show##vis" : "Hide##vis"))
+                        {
+                            FurPresets.SetHidden(config, entry.Key, !entry.Hidden);
+                            changed = true;
+                        }
+                        if (ImGui.IsItemHovered())
+                            Tooltip(entry.Hidden ? "Hidden from the preset dropdown above. Click to show it." : "Shown in the preset dropdown above. Click to hide it.");
+
+                        ImGui.TableSetColumnIndex(3);
+                        if (!entry.IsBuiltIn)
+                        {
+                            if (ImGui.SmallButton("Update##upd"))
+                                changed |= FurPresets.UpdateUserPreset(config, entry.Name);
+                            if (ImGui.IsItemHovered()) Tooltip("Overwrite this preset with your current settings.");
+                            ImGui.SameLine(0, 3);
+                            if (ImGui.SmallButton("Rename##ren"))
+                            {
+                                renamingFrom = entry.Name;
+                                renameBuffer = entry.Name;
+                                openRenamePopup = true;
+                            }
+                            ImGui.SameLine(0, 3);
+                            if (ImGui.SmallButton("Del##del"))
+                                changed |= FurPresets.DeleteUserPreset(config, entry.Name);
+                            if (ImGui.IsItemHovered()) Tooltip("Delete this custom preset.");
+                        }
+                        else
+                        {
+                            ImGui.BeginDisabled();
+                            ImGui.TextUnformatted("Default");
+                            ImGui.EndDisabled();
+                        }
+
+                        ImGui.PopID();
+                    }
+                    ImGui.EndTable();
+                }
+
+                if (openRenamePopup)
+                {
+                    ImGui.OpenPopup("RenamePresetPopup");
+                    openRenamePopup = false;
+                }
+                if (ImGui.BeginPopup("RenamePresetPopup"))
+                {
+                    ImGui.TextUnformatted($"Rename \"{renamingFrom}\"");
+                    if (ImGui.IsWindowAppearing()) ImGui.SetKeyboardFocusHere();
+                    ImGui.SetNextItemWidth(220f);
+                    var enterRen = ImGui.InputText("##renameInput", ref renameBuffer, 64, ImGuiInputTextFlags.EnterReturnsTrue);
+                    var trimmedRen = renameBuffer.Trim();
+                    var renConflict = trimmedRen.Length > 0
+                        && !string.Equals(trimmedRen, renamingFrom, StringComparison.OrdinalIgnoreCase)
+                        && FurPresets.FindUserPreset(config, trimmedRen) != null;
+                    if (renConflict)
+                    {
+                        ImGui.BeginDisabled();
+                        ImGui.TextUnformatted("A preset with that name already exists.");
+                        ImGui.EndDisabled();
+                    }
+                    var canRename = trimmedRen.Length > 0 && !renConflict;
+                    var clickRen = DisabledIf(!canRename, () => ImGui.Button("Rename##confirmRen"));
+                    if ((clickRen || enterRen) && canRename)
+                    {
+                        changed |= FurPresets.RenameUserPreset(config, renamingFrom, trimmedRen);
+                        ImGui.CloseCurrentPopup();
+                    }
+                    ImGui.SameLine();
+                    if (ImGui.Button("Cancel##cancelRen")) ImGui.CloseCurrentPopup();
+                    ImGui.EndPopup();
+                }
+
+                ImGui.Spacing();
+                var needSameLine = false;
+                if (FurPresets.AnyBuiltInVisible(config))
+                {
+                    if (ImGui.Button("Hide defaults"))
+                    {
+                        FurPresets.SetAllBuiltInsHidden(config, true);
+                        changed = true;
+                    }
+                    if (ImGui.IsItemHovered()) Tooltip("Hide Wall Fur 10%, Wall Fur 25%, and Classic from the preset dropdown above (they stay available here).");
+                    needSameLine = true;
+                }
+                if (FurPresets.AnyBuiltInHidden(config))
+                {
+                    if (needSameLine) ImGui.SameLine();
+                    if (ImGui.Button("Show all defaults"))
+                    {
+                        FurPresets.SetAllBuiltInsHidden(config, false);
+                        changed = true;
+                    }
+                    needSameLine = true;
+                }
+                if (config.UserPresets.Count > 0)
+                {
+                    if (needSameLine) ImGui.SameLine();
+                    if (ImGui.Button("Move defaults to bottom"))
+                    {
+                        FurPresets.MoveDefaultsToEnd(config);
+                        changed = true;
+                    }
+                    if (ImGui.IsItemHovered()) Tooltip("Put all your custom presets first and move the default presets to the end.");
+                    needSameLine = true;
+                }
+                if (config.PresetOrder.Count > 0)
+                {
+                    if (needSameLine) ImGui.SameLine();
+                    if (ImGui.Button("Reset order"))
+                    {
+                        FurPresets.ResetOrder(config);
+                        changed = true;
+                    }
+                }
                 ImGui.EndTabItem();
             }
 
@@ -1184,14 +1436,21 @@ public sealed unsafe class Plugin : IDalamudPlugin
         ImGui.EndTooltip();
     }
 
+    private static readonly HashSet<string> PreservedOnReset =
+    [
+        nameof(Configuration.FurTexturePaths),
+        nameof(Configuration.UserPresets),
+        nameof(Configuration.HiddenPresets),
+        nameof(Configuration.PresetOrder),
+    ];
+
     private void CopyDefaults()
     {
         foreach (var p in typeof(Configuration).GetProperties())
         {
-            if (p.CanWrite && p.Name != nameof(Configuration.FurTexturePaths))
+            if (p.CanWrite && !PreservedOnReset.Contains(p.Name))
                 p.SetValue(config, p.GetValue(Defaults));
         }
-            
     }
 
     private static readonly Configuration Defaults = new();

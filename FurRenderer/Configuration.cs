@@ -118,4 +118,50 @@ public sealed class Configuration : IPluginConfiguration
     public bool DebugSolid { get; set; }
 
     public List<string> FurTexturePaths { get; set; } = [];
+
+    /// <summary>User-created look presets saved with this configuration.</summary>
+    public List<SavedPreset> UserPresets { get; set; } = [];
+    /// <summary>Preset keys hidden from the preset dropdown (built-in IDs like "wall-10" or "user:&lt;name&gt;").</summary>
+    public List<string> HiddenPresets { get; set; } = [];
+    /// <summary>Custom display order of preset keys (built-in IDs and "user:&lt;name&gt;"). Empty = default order.</summary>
+    public List<string> PresetOrder { get; set; } = [];
+}
+
+[Serializable]
+public sealed class SavedPreset
+{
+    public string Name { get; set; } = "";
+    public string Description { get; set; } = "";
+    public FurStyle Style { get; set; } = FurStyle.Classic;
+    public float WallPileScale { get; set; } = 0.25f;
+    public float Density { get; set; } = 1.0f;
+    public int ChildCount { get; set; } = 3;
+    public float ChildSpread { get; set; } = 0.01f;
+    public float LengthScale { get; set; } = 1.5f;
+    public float WidthScale { get; set; } = 1.065f;
+    public float MinPixelWidth { get; set; } = 0.595f;
+    public float Opacity { get; set; } = 1.0f;
+    public float FadeStart { get; set; } = 0.25f;
+    public float TemporalSmoothing { get; set; } = 0.9f;
+    public float Gravity { get; set; } = 0f;
+    public Vector3 BaseColor { get; set; } = new(0.641f, 0.205f, 0.328f);
+    public bool RecolorUndyed { get; set; } = true;
+    public float RootDarken { get; set; } = 0f;
+    public float UndercoatDarken { get; set; } = 0.3f;
+    public float HueJitter { get; set; } = 0.4f;
+    public Vector3 AmbientColor { get; set; } = new(0.45f, 0.42f, 0.45f);
+    public float LightIntensity { get; set; } = 0.9f;
+    public float Specular { get; set; } = 0.05f;
+    public float SurfaceLighting { get; set; } = 0.3f;
+    public float Absorption { get; set; } = 0.4f;
+    public bool FacingDepthEnabled { get; set; }
+    public float FacingDepth { get; set; } = 2f;
+    public float SceneLighting { get; set; } = 1f;
+    public float SceneGain { get; set; } = 1.5f;
+    public float SceneSmoothing { get; set; } = 0f;
+    public float OutputGamma { get; set; } = 2.2f;
+    public float Exposure { get; set; } = 1.6f;
+    public float AgxToneMap { get; set; } = 1f;
+    public bool HideBuriedStrands { get; set; } = true;
+    public bool TemporalDither { get; set; }
 }
