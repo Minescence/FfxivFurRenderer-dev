@@ -3,12 +3,21 @@ using Dalamud.Configuration;
 
 namespace FurRenderer;
 
+public enum FurStyle
+{
+    Classic = 0,
+    WallFur = 1,
+}
+
 [Serializable]
 public sealed class Configuration : IPluginConfiguration
 {
     public int Version { get; set; } = 14;
 
     public bool Enabled { get; set; } = true;
+    public FurStyle Style { get; set; } = FurStyle.Classic;
+    /// <summary>Wall Fur pile length scale (0.10 = ~3 cm short velvet, 0.25 = ~7 cm plush, 1.00 = full scale).</summary>
+    public float WallPileScale { get; set; } = 0.25f;
     public bool OnlyInGpose { get; set; }
     /// <summary>Also draw fur on the other visible characters (players around you, actors posed in GPose).</summary>
     public bool OtherPlayers { get; set; }

@@ -108,12 +108,14 @@ internal static unsafe class DiagnosticReport
 
         // Paths (mod files, the game folder) can hold the Windows user name: as written, with '/', and JSON-escaped ("\\") in
         // the settings sections, where a disk path in FurTexturePaths otherwise kept it.
-        var profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-        var report = text.ToString();
+        return Redact(text.ToString(), Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), Environment.UserName);
+    }
+
+    internal static string Redact(string report, string profile, string user)
+    {
         if (profile.Length > 3)
             foreach (var form in new[] { profile, profile.Replace('\\', '/'), profile.Replace("\\", "\\\\") })
                 report = report.Replace(form, "%USERPROFILE%", StringComparison.OrdinalIgnoreCase);
-        var user = Environment.UserName;
         if (user.Length >= 3)
         {
             report = report.Replace($"\\{user}\\", "\\%USERNAME%\\", StringComparison.OrdinalIgnoreCase);

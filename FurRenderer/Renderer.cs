@@ -41,7 +41,8 @@ internal struct FrameConstants
     public uint RecolorUndyed; public float TemporalBlend; public uint HideBuried; public float SceneSmoothing;
     public Matrix4x4 LastViewProj;
     public uint SeenBase, SeenDrawn, SurfaceLightWidth, SurfaceLightHeight;
-    public Vector2 SceneJitter, FramePad;
+    public Vector2 SceneJitter;
+    public uint FurStyle; public float WallPileScale;
 }
 
 /// <summary>
@@ -62,6 +63,10 @@ internal sealed unsafe class Renderer : IDisposable
     private ID3D11PixelShader* ps;
     private ID3D11VertexShader* vsUnder;
     private ID3D11PixelShader* psUnder;
+    private ID3D11VertexShader* vsWall;
+    private ID3D11PixelShader* psWall;
+    private ID3D11VertexShader* vsUnderWall;
+    private ID3D11PixelShader* psUnderWall;
     private ID3D11VertexShader* vsComposite;
     private ID3D11PixelShader* psComposite;
     private ID3D11PixelShader* psTemporal;
@@ -163,6 +168,154 @@ internal sealed unsafe class Renderer : IDisposable
     private readonly ID3D11Query*[] statsQueries = new ID3D11Query*[QueryFrames];
     private readonly bool[] queryIssued = new bool[QueryFrames];
     private int queryFrame;
+#if DEV_TOOLS
+    // Opt-in per-pass GPU profiling and intermediate render-target inspection for the headless harness and tests.
+    // Compiled out of public releases and zero-overhead unless CollectDetailedPerf is set.
+    internal sealed record FrameProfile(double TotalMs, IReadOnlyDictionary<string, double> Passes,
+        ulong VsInvocations, ulong PsInvocations, ulong CsInvocations, ulong Primitives, long DrawnInstances, long TotalInstances)
+    {
+        public double DrawnShare => TotalInstances > 0 ? (double)DrawnInstances / TotalInstances : 0;
+    }
+
+    private const int MaxMarks = 128;
+    private ID3D11Query*[,]? markQueries;
+    private string[,]? markNames;
+    private readonly int[] markCount = new int[QueryFrames];
+    private int markSlot;
+    private int lastQuerySlot = -1;
+
+    internal bool CollectDetailedPerf { get; set; }
+    internal Action<FrameProfile>? OnProfile { get; set; }
+    internal FrameProfile? LastProfile { get; private set; }
+    internal ID3D11Texture2D* SurfaceLightTexture => surfaceLight;
+    internal ID3D11Texture2D* OverlaidTexture => overlaid;
+    internal ID3D11Texture2D* SceneLumaTexture => sceneLuma;
+    internal ID3D11Texture2D* FurResolvedTexture => furResolved;
+    internal ID3D11Texture2D* HistoryTexture => historyFlip ? history0 : history1;
+    internal ID3D11Texture2D* OwnDepthTexture => ownDepth;
+    internal ID3D11Texture2D* MotionTexture => motion;
+    internal ID3D11Texture2D* StrandIdTexture => idTarget;
+    internal ID3D11Texture2D* HiZTexture => hiZ;
+    internal uint LastSampleCount => sampleCount;
+
+    internal void ResetTemporalHistory()
+    {
+        historyTime = 0;
+        keyLightTime = 0;
+    }
+
+    internal static void ResetItemHistory(IEnumerable<FurDraw> draws)
+    {
+        foreach (var d in draws) (d.Buffers.SeenFrame, d.Buffers.SeenDrawn, d.Buffers.LastSkin) = (-2, 0, null);
+    }
+
+    private void EnsureMarkQueries()
+    {
+        if (markQueries != null) return;
+        markQueries = new ID3D11Query*[QueryFrames, MaxMarks];
+        markNames = new string[QueryFrames, MaxMarks];
+        var queryDesc = new D3D11_QUERY_DESC { Query = D3D11_QUERY.D3D11_QUERY_TIMESTAMP };
+        for (var i = 0; i < QueryFrames; i++)
+            for (var m = 0; m < MaxMarks; m++)
+            {
+                ID3D11Query* q;
+                Check(device->CreateQuery(&queryDesc, &q), "CreateQuery(mark)");
+                markQueries[i, m] = q;
+            }
+    }
+
+    private void Mark(ID3D11DeviceContext* ctx, string name)
+    {
+        if (!CollectDetailedPerf || markQueries == null || markNames == null) return;
+        var n = markCount[markSlot];
+        if (n >= MaxMarks) return;
+        ctx->End((ID3D11Asynchronous*)markQueries[markSlot, n]);
+        markNames[markSlot, n] = name;
+        markCount[markSlot] = n + 1;
+    }
+
+    /// <summary>Reads the query slot, optionally blocking until the GPU finishes (for deterministic headless benchmarks).</summary>
+    private FrameProfile? ReadProfileSlot(ID3D11DeviceContext* ctx, int slot, bool wait)
+    {
+        if (!queryIssued[slot]) return null;
+        var flags = wait ? 0u : (uint)D3D11_ASYNC_GETDATA_FLAG.D3D11_ASYNC_GETDATA_DONOTFLUSH;
+        bool Get<T>(ID3D11Query* q, out T data) where T : unmanaged
+        {
+            T value = default;
+            while (true)
+            {
+                var hr = ctx->GetData((ID3D11Asynchronous*)q, &value, (uint)sizeof(T), flags);
+                if (hr.Value == 0) { data = value; return true; }
+                if (!wait || hr.Value != 1) { data = default; return false; } // S_FALSE (1) = still busy
+                Thread.Yield();
+            }
+        }
+        if (!Get(disjointQueries[slot], out D3D11_QUERY_DATA_TIMESTAMP_DISJOINT disjoint)
+            || !Get(startQueries[slot], out ulong start)
+            || !Get(endQueries[slot], out ulong end)
+            || !Get(statsQueries[slot], out D3D11_QUERY_DATA_PIPELINE_STATISTICS stats)
+            || disjoint.Disjoint || disjoint.Frequency == 0)
+            return null;
+
+        var passes = new Dictionary<string, double>();
+        if (markQueries != null && markNames != null)
+        {
+            var last = start;
+            for (var i = 0; i < markCount[slot]; i++)
+            {
+                if (!Get(markQueries[slot, i], out ulong t)) return null;
+                var ms = t >= last ? (t - last) * 1000.0 / disjoint.Frequency : 0;
+                var key = markNames[slot, i];
+                passes[key] = passes.GetValueOrDefault(key) + ms;
+                last = t;
+            }
+        }
+        long instances = 0;
+        D3D11_MAPPED_SUBRESOURCE mapped;
+        var mapFlags = wait ? 0u : (uint)D3D11_MAP_FLAG.D3D11_MAP_FLAG_DO_NOT_WAIT;
+        if (argsStaging[slot] != null && ctx->Map((ID3D11Resource*)argsStaging[slot], 0, D3D11_MAP_READ, mapFlags, &mapped).SUCCEEDED)
+        {
+            for (var k = 0; k < argsItems[slot]; k++) instances += ((uint*)mapped.pData)[k * 4 + 1];
+            ctx->Unmap((ID3D11Resource*)argsStaging[slot], 0);
+        }
+        var profile = new FrameProfile((end - start) * 1000.0 / disjoint.Frequency, passes,
+            stats.VSInvocations, stats.PSInvocations, stats.CSInvocations, stats.CPrimitives, instances, argsTotal[slot]);
+        LastProfile = profile;
+        PerfInfo = $"GPU {profile.TotalMs:F2} ms; {profile.VsInvocations / 1e6:F1}M vertices, {profile.PsInvocations / 1e6:F1}M fragments; {profile.DrawnShare * 100.0:F0}% of strands drawn";
+        return profile;
+    }
+
+    /// <summary>Flushes and reads all pending in-flight query slots in issue order, invoking <see cref="OnProfile"/> for each.</summary>
+    internal List<FrameProfile> DrainProfiles(ID3D11DeviceContext* ctx)
+    {
+        ctx->Flush();
+        var list = new List<FrameProfile>();
+        var first = queryFrame >= QueryFrames ? queryFrame % QueryFrames : 0;
+        var count = Math.Min(queryFrame, QueryFrames);
+        for (var i = 0; i < count; i++)
+        {
+            var slot = (first + i) % QueryFrames;
+            if (!queryIssued[slot]) continue;
+            if (ReadProfileSlot(ctx, slot, wait: true) is { } p)
+            {
+                list.Add(p);
+                OnProfile?.Invoke(p);
+            }
+            queryIssued[slot] = false;
+        }
+        return list;
+    }
+
+    /// <summary>Flushes and reads the most recently issued frame's profile.</summary>
+    internal FrameProfile? ReadLastProfile(ID3D11DeviceContext* ctx)
+    {
+        if (lastQuerySlot < 0 || !queryIssued[lastQuerySlot]) return LastProfile;
+        ctx->Flush();
+        var p = ReadProfileSlot(ctx, lastQuerySlot, wait: true);
+        queryIssued[lastQuerySlot] = false;
+        return p;
+    }
+#endif
 
     /// <summary>GPU time and shader invocations of a recent fur draw (for the settings window and debug results).</summary>
     public string PerfInfo { get; private set; } = "";
@@ -193,6 +346,10 @@ internal sealed unsafe class Renderer : IDisposable
         Pixel(code, "PSMain", ref ps);
         Vertex(code, "VSUnder", ref vsUnder);
         Pixel(code, "PSUnder", ref psUnder);
+        if (code.ContainsKey("VSMainWall")) Vertex(code, "VSMainWall", ref vsWall);
+        if (code.ContainsKey("PSMainWall")) Pixel(code, "PSMainWall", ref psWall);
+        if (code.ContainsKey("VSUnderWall")) Vertex(code, "VSUnderWall", ref vsUnderWall);
+        if (code.ContainsKey("PSUnderWall")) Pixel(code, "PSUnderWall", ref psUnderWall);
         Vertex(code, "VSComposite", ref vsComposite);
         Pixel(code, "PSComposite", ref psComposite);
         Pixel(code, "PSTemporal", ref psTemporal);
@@ -608,10 +765,12 @@ internal sealed unsafe class Renderer : IDisposable
         // Eased over about a second: the game's light jumps between moon and sun at 06:00 and 18:00, and the fur would pop.
         var now = Stopwatch.GetTimestamp();
         var step = keyLightTime != 0 ? 1f - MathF.Exp(-3f * (float)Stopwatch.GetElapsedTime(keyLightTime, now).TotalSeconds) : 1f;
-        var eased = Vector3.Lerp(keyLight, lightTarget, step);
+        var eased = keyLightTime != 0 && Vector3.DistanceSquared(keyLight, lightTarget) >= 1e-12f ? Vector3.Lerp(keyLight, lightTarget, step) : lightTarget;
         (keyLight, keyLightTime) = (eased.LengthSquared() > 1e-6f ? Vector3.Normalize(eased) : lightTarget, now);
         var light = keyLight;
         var autoUv = new Vector2(depthSize.X / bbDesc.Width, depthSize.Y / bbDesc.Height);
+        var isWall = cfg.Style == FurStyle.WallFur && vsWall != null && psWall != null && vsUnderWall != null && psUnderWall != null;
+        var wallPileScale = Math.Clamp(cfg.WallPileScale, 0.05f, 1.0f);
         var fc = new FrameConstants
         {
             ViewProj = view * proj,
@@ -621,6 +780,8 @@ internal sealed unsafe class Renderer : IDisposable
             MinPixelWidth = cfg.MinPixelWidth,
             ViewportSize = new Vector2(bbDesc.Width, bbDesc.Height),
             SceneJitter = new Vector2(jitter.X * bbDesc.Width * 0.5f, -jitter.Y * bbDesc.Height * 0.5f), // clip space -> pixels (y down)
+            FurStyle = isWall ? 1u : 0u,
+            WallPileScale = wallPileScale,
             SurfaceLightWidth = SurfaceLightSide(bbDesc.Width),
             SurfaceLightHeight = SurfaceLightSide(bbDesc.Height),
             DepthUvScale = autoUv,
@@ -633,7 +794,8 @@ internal sealed unsafe class Renderer : IDisposable
             UndercoatDarken = cfg.UndercoatDarken,
             AmbientColor = cfg.AmbientColor,
             Opacity = cfg.Opacity,
-            LengthScale = cfg.LengthScale,
+            // In Wall Fur mode, LengthScale feeds SceneLit's strand reach and HideBuried's thickness (0.05 * LengthScale ≈ 0.30 * WallPileScale).
+            LengthScale = isWall ? Math.Clamp(wallPileScale * 6.0f, 0.2f, 6.0f) : cfg.LengthScale,
             WidthScale = cfg.WidthScale,
             DepthBiasMeters = cfg.DepthBiasMeters,
             Specular = cfg.Specular,
@@ -664,6 +826,16 @@ internal sealed unsafe class Renderer : IDisposable
 
         using var saved = new SavedState(ctx);
         var querySlot = queryFrame++ % QueryFrames;
+#if DEV_TOOLS
+        if (CollectDetailedPerf)
+        {
+            EnsureMarkQueries();
+            if (queryIssued[querySlot] && ReadProfileSlot(ctx, querySlot, wait: OnProfile != null) is { } prof)
+                OnProfile?.Invoke(prof);
+            (markSlot, markCount[querySlot]) = (querySlot, 0);
+        }
+        else
+#endif
         ReadPerf(ctx, querySlot);
         ctx->Begin((ID3D11Asynchronous*)disjointQueries[querySlot]);
         ctx->End((ID3D11Asynchronous*)startQueries[querySlot]);
@@ -683,6 +855,9 @@ internal sealed unsafe class Renderer : IDisposable
             var none = stackalloc uint[4];
             ctx->ClearUnorderedAccessViewUint(seenNowUav, none);
         }
+#if DEV_TOOLS
+        Mark(ctx, "clear");
+#endif
         var furRtvCount = feedback ? 3u : 2u;
         var furRtvs = stackalloc ID3D11RenderTargetView*[3] { furColorRtv, motionRtv, feedback ? idRtv : null };
         ctx->OMSetRenderTargets(furRtvCount, furRtvs, ownDepthDsv);
@@ -717,6 +892,9 @@ internal sealed unsafe class Renderer : IDisposable
             var copy = sceneCopySrv;
             ctx->PSSetShaderResources(10, 1, &copy);
             ctx->Draw(3, 0);
+#if DEV_TOOLS
+            Mark(ctx, "luma");
+#endif
             if (fc.UseSceneDepth != 0)
             {
                 var lightViewport = viewport;
@@ -761,6 +939,9 @@ internal sealed unsafe class Renderer : IDisposable
                         ctx->IASetIndexBuffer(item.MeshIndices, DXGI_FORMAT_R32_UINT, 0);
                         ctx->DrawIndexed(item.MeshIndexCount, 0, 0);
                     }
+#if DEV_TOOLS
+                    Mark(ctx, pass == 0 ? "surfaceLight" : "overlaid");
+#endif
                 }
                 ctx->RSSetViewports(1, &viewport);
                 ctx->OMSetBlendState(blend, blendFactor, 0xFFFFFFFF);
@@ -768,7 +949,13 @@ internal sealed unsafe class Renderer : IDisposable
                 ID3D11ShaderResourceView* unbound = null;
                 ctx->PSSetShaderResources(11, 1, &unbound); // PSOverlaid's input, not left bound while GenerateMips writes the mips
                 ctx->GenerateMips(surfaceLightSrv);
+#if DEV_TOOLS
+                Mark(ctx, "surfaceLight");
+#endif
                 ctx->GenerateMips(overlaidSrv);
+#if DEV_TOOLS
+                Mark(ctx, "overlaid");
+#endif
                 var lightSrv = surfaceLightSrv;
                 ctx->PSSetShaderResources(11, 1, &lightSrv);
                 ctx->VSSetShaderResources(11, 1, &lightSrv); // VSMain reads the light at strand roots
@@ -794,6 +981,9 @@ internal sealed unsafe class Renderer : IDisposable
         if (fc.CullFlags != 0 && fc.UseSceneDepth != 0 && BuildHiZ(ctx, sceneDepth, depthSize))
             (fc.CullFlags, fc.HiZWidth, fc.HiZHeight, fc.HiZLevels) = (3u, hiZW, hiZH, (uint)hiZLevelUavs.Length);
         if (feedback) fc.CullFlags |= 4u;
+#if DEV_TOOLS
+        Mark(ctx, "hiZ");
+#endif
         long strandInstances = 0;
 
         var csSrvs = stackalloc ID3D11ShaderResourceView*[3];
@@ -843,6 +1033,9 @@ internal sealed unsafe class Renderer : IDisposable
             ctx->CSSetShader(csScatter, null, 0);
             ctx->Dispatch((drawn + 63) / 64, 1, 1);
             ctx->CSSetShader(csStrandMatrices, null, 0);
+#if DEV_TOOLS
+            Mark(ctx, "cs");
+#endif
             for (var u = 0; u < 8; u++) csUavs[u] = null;
             ctx->CSSetUnorderedAccessViews(0, 8, csUavs, null); // or the VS can't read them and the draw can't take its arguments
 
@@ -869,14 +1062,20 @@ internal sealed unsafe class Renderer : IDisposable
             {
                 ctx->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
                 ctx->IASetIndexBuffer(item.MeshIndices, DXGI_FORMAT_R32_UINT, 0);
-                ctx->VSSetShader(vsUnder, null, 0);
-                ctx->PSSetShader(psUnder, null, 0);
+                ctx->VSSetShader(isWall ? vsUnderWall : vsUnder, null, 0);
+                ctx->PSSetShader(isWall ? psUnderWall : psUnder, null, 0);
                 ctx->DrawIndexed(item.MeshIndexCount, 0, 0);
+#if DEV_TOOLS
+                Mark(ctx, "undercoat");
+#endif
             }
             ctx->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
-            ctx->VSSetShader(vs, null, 0);
-            ctx->PSSetShader(ps, null, 0);
+            ctx->VSSetShader(isWall ? vsWall : vs, null, 0);
+            ctx->PSSetShader(isWall ? psWall : ps, null, 0);
             ctx->DrawInstancedIndirect(drawArgs, argsAt);
+#if DEV_TOOLS
+            Mark(ctx, "strands");
+#endif
         }
         if (feedback)
         {
@@ -899,6 +1098,9 @@ internal sealed unsafe class Renderer : IDisposable
                 var box = new D3D11_BOX { left = seenBases[d] * 4, right = (seenBases[d] + (uint)item.StrandCount) * 4, bottom = 1, back = 1 };
                 ctx->CopySubresourceRegion((ID3D11Resource*)item.LastSeen, 0, 0, 0, 0, (ID3D11Resource*)seenNow, 0, &box);
             }
+#if DEV_TOOLS
+            Mark(ctx, "seen");
+#endif
         }
         foreach (var draw in draws) draw.Buffers.LastSkin = draw.Skin;
         ctx->CopyResource((ID3D11Resource*)argsStaging[querySlot], (ID3D11Resource*)drawArgs);
@@ -906,6 +1108,9 @@ internal sealed unsafe class Renderer : IDisposable
 
         // Resolve the fur layer, blend it with the last frames' (PSTemporal) and that over the frame.
         ctx->ResolveSubresource((ID3D11Resource*)furResolved, 0, (ID3D11Resource*)furColor, 0, DXGI_FORMAT_R8G8B8A8_UNORM);
+#if DEV_TOOLS
+        Mark(ctx, "resolve");
+#endif
         var historyRtv = historyFlip ? historyRtv1 : historyRtv0;
         var historySrv = historyFlip ? historySrv1 : historySrv0;
         var lastSrv = historyFlip ? historySrv0 : historySrv1;
@@ -927,6 +1132,9 @@ internal sealed unsafe class Renderer : IDisposable
         var clampSampler = linearClamp;
         ctx->PSSetSamplers(0, 1, &clampSampler);
         ctx->Draw(3, 0);
+#if DEV_TOOLS
+        Mark(ctx, "temporal");
+#endif
         // The back buffer's view, made this late so a throw earlier in Draw can't keep it (released at the end).
         Release(ref rtv); // left over only if the last draw threw below
         fixed (ID3D11RenderTargetView** out_ = &rtv) Check(device->CreateRenderTargetView((ID3D11Resource*)backBuffer, null, out_), "CreateRenderTargetView");
@@ -936,6 +1144,9 @@ internal sealed unsafe class Renderer : IDisposable
         ctx->PSSetShader(psComposite, null, 0);
         ctx->PSSetShaderResources(7, 1, &historySrv); // PSDepth below reads it too
         ctx->Draw(3, 0);
+#if DEV_TOOLS
+        Mark(ctx, "composite");
+#endif
 
         // Fur depth into the game's depth buffer, for depth-based post effects (ReShade). Only when it maps 1:1 to the frame.
         if (fc.UseSceneDepth != 0 && sceneDepth != null && (uint)depthSize.X == bbDesc.Width && (uint)depthSize.Y == bbDesc.Height && EnsureSceneDepthDsv(sceneDepth))
@@ -951,11 +1162,17 @@ internal sealed unsafe class Renderer : IDisposable
             ctx->Draw(3, 0);
             ctx->OMSetRenderTargets(0, null, null);
             Release(ref sceneDepthDsv); // a cached view kept the game's old depth texture alive after a resize
+#if DEV_TOOLS
+            Mark(ctx, "depth");
+#endif
         }
         ctx->End((ID3D11Asynchronous*)statsQueries[querySlot]);
         ctx->End((ID3D11Asynchronous*)endQueries[querySlot]);
         ctx->End((ID3D11Asynchronous*)disjointQueries[querySlot]);
         queryIssued[querySlot] = true;
+#if DEV_TOOLS
+        lastQuerySlot = querySlot;
+#endif
 #if DEV_TOOLS
         if (cfg.DebugSolid)
         {
@@ -1237,10 +1454,23 @@ internal sealed unsafe class Renderer : IDisposable
         "CSStrandMatrices", "CSBucketOffsets", "CSScatter", "CSHiZFirst", "CSSeen", "CSHiZDown",
     ];
 
+    // Optional style entry points: always present in current Fur.hlsl, skipped only when FurRenderer.Harness compiles older git commits.
+    private static readonly string[] OptionalEntries =
+    [
+        "VSMainWall", "PSMainWall", "VSUnderWall", "PSUnderWall",
+    ];
+
     /// <summary>Compiles every entry point to bytecode. CPU only (no device), so the plugin runs it on a worker thread at load:
     /// D3DCompile takes about a second, which froze the game when it ran on the render thread at the first draw.</summary>
     public static Dictionary<string, byte[]> CompileShaders(byte[] source, string path)
-        => Entries.ToDictionary(e => e, e => Compile(source, path, e, e[..2].ToLowerInvariant() + "_5_0"));
+    {
+        var compiled = Entries.ToDictionary(e => e, e => Compile(source, path, e, e[..2].ToLowerInvariant() + "_5_0"));
+        var text = Encoding.UTF8.GetString(source);
+        foreach (var e in OptionalEntries)
+            if (text.Contains(e, StringComparison.Ordinal))
+                compiled[e] = Compile(source, path, e, e[..2].ToLowerInvariant() + "_5_0");
+        return compiled;
+    }
 
     private void Vertex(IReadOnlyDictionary<string, byte[]> code, string entry, ref ID3D11VertexShader* shader)
     {
@@ -1314,7 +1544,8 @@ internal sealed unsafe class Renderer : IDisposable
     public void Dispose()
     {
         Release(ref vs); Release(ref ps); Release(ref constants);
-        Release(ref vsUnder); Release(ref psUnder); Release(ref vsComposite); Release(ref psComposite); Release(ref psTemporal); Release(ref psDepth);
+        Release(ref vsUnder); Release(ref psUnder);
+        Release(ref vsWall); Release(ref psWall); Release(ref vsUnderWall); Release(ref psUnderWall); Release(ref vsComposite); Release(ref psComposite); Release(ref psTemporal); Release(ref psDepth);
         Release(ref psSceneLuma); Release(ref psSurfaceLight); Release(ref psOverlaid); Release(ref linearClamp); Release(ref linearWrap); Release(ref csStrandMatrices);
         Release(ref csHiZFirst); Release(ref csHiZDown);
         Release(ref csSeen); Release(ref idSrv); Release(ref idRtv); Release(ref idTarget); Release(ref seenNowUav); Release(ref seenNow);
@@ -1336,6 +1567,16 @@ internal sealed unsafe class Renderer : IDisposable
         {
             Release(ref disjointQueries[i]); Release(ref startQueries[i]); Release(ref endQueries[i]); Release(ref statsQueries[i]);
         }
+#if DEV_TOOLS
+        if (markQueries != null)
+        {
+            for (var i = 0; i < QueryFrames; i++)
+                for (var m = 0; m < MaxMarks; m++)
+                    if (markQueries[i, m] != null) { ((IUnknown*)markQueries[i, m])->Release(); markQueries[i, m] = null; }
+            markQueries = null;
+            markNames = null;
+        }
+#endif
         device->Release();
     }
 

@@ -5,8 +5,13 @@
 | Tests | What they catch | Needs |
 |---|---|---|
 | `FrameConstantsLayoutTests`, `ShaderBindingTests` | C# and Fur.hlsl disagreeing on the cbuffer, registers, saved slots, buffer strides | nothing |
+| `FurGrowerTests` | Runtime `.mdl` growth regressions (4/8-influence skinning, Half4 vanilla models, material/attribute filters, `strandCap` thinning, UV seam welding without double-sided cancellation, border overhang lean, zero-weight bone fallback) | nothing |
+| `PluginCoreTests` | `RaceDeformer` chain walks & cycle guards, `DiagnosticReport` path/username redaction (including JSON-escaped backslashes), `Configuration` legacy-field cleanup, `FurAsset` magic/format validation | nothing |
 | `SceneLitTests` | shadows turning grey (a shadow wider than the light's reach must read as dark as it is), and the striped shadows (the light by a shadow's edge must hold as the coat slides over SurfaceLight's texel grid) | a D3D11 GPU |
+| `HeadlessRenderTests` | End-to-end grown-path D3D11 rendering without FFXIV or external assets (determinism, config toggles, multi-item `RecolorUndyed` isolation, `Overlaid` depth discrimination against distant lining leaks, Halton TAA-jitter temporal smoothing, and dev per-pass GPU profiler / intermediate render targets) | a D3D11 GPU |
 | `ReplayTests` | any change in what the renderer draws on real scenes, at the captured settings and each preset | captured frames (below); the synthetic one needs the baked coat and `DevTools.flag` |
+
+For interactive offline look-dev, shader/git A/B diffs, multi-frame motion/jitter MP4 capture, intermediate pipeline inspection, and ABAB per-pass GPU benchmarking without launching the game, see [FurRenderer.Harness/README.md](../FurRenderer.Harness/README.md).
 
 ## Replay tests
 

@@ -35,6 +35,9 @@ public unsafe class ShaderBindingTests
     public void Every_binding_lies_in_the_slots_SavedState_restores()
     {
         var saved = (Dictionary<string, (int First, int End)>)Renderer.GetField("SavedSlots", BindingFlags.NonPublic | BindingFlags.Static)!.GetValue(null)!;
+        var entries = Bindings.Value.Select(b => b.Entry).ToHashSet();
+        foreach (var wallEntry in new[] { "VSMainWall", "PSMainWall", "VSUnderWall", "PSUnderWall" })
+            Assert.Contains(wallEntry, entries);
         var problems = Bindings.Value
             .Where(b => !saved.TryGetValue($"{b.Entry[..2]} {b.Kind}", out var r) || b.First < r.First || b.First + b.Count > r.End)
             .Select(b => $"{b.Entry}: {b.Name} at {b.Kind}{b.First} (x{b.Count}) is outside SavedSlots[\"{b.Entry[..2]} {b.Kind}\"]")

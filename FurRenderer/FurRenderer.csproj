@@ -11,7 +11,7 @@
     <EnableDefaultCompileItems>true</EnableDefaultCompileItems>
     <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
     <DalamudLibPath>$(APPDATA)\XIVLauncher\addon\Hooks\dev\</DalamudLibPath>
-    <Version>0.6.8</Version>
+    <Version>0.7.0</Version>
     <RootNamespace>FurRenderer</RootNamespace>
     <!-- Untracked marker: a dev checkout has it, a clean clone (the release build) doesn't. -->
     <DevToolsFlag Condition="Exists('$(MSBuildProjectDirectory)\DevTools.flag')">true</DevToolsFlag>
@@ -27,8 +27,9 @@
   </ItemGroup>
 
   <ItemGroup>
-    <!-- ReplayTests drive Renderer, FurAsset and FurGrower directly. -->
+    <!-- ReplayTests and the headless workbench drive Renderer, FurAsset and FurGrower directly. -->
     <InternalsVisibleTo Include="FurRenderer.Tests" />
+    <InternalsVisibleTo Include="FurRenderer.Harness" />
   </ItemGroup>
 
   <ItemGroup>

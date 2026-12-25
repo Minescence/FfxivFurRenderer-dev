@@ -157,7 +157,6 @@ public sealed unsafe class Plugin : IDalamudPlugin
         }
         // 6 (the reference fit) turned every camera-facing stretch of fur into deep crimson bands and spots.
         if (config.Version < 11) { config.FacingDepth = 2f; config.Version = 11; }
-        if (config.Version < 12) { config.Version = 12; }
         if (config.Version < 13)
         {
             config.SceneSmoothing = Defaults.SceneSmoothing; // Smooth shadows now off by default
@@ -837,191 +836,302 @@ public sealed unsafe class Plugin : IDalamudPlugin
     }
 
     private string newPath = "";
+    private static readonly string[] StyleNames = ["Classic", "Wall Fur"];
 
     private void DrawWindow()
     {
-        ImGui.SetNextWindowSize(new Vector2(420, 560), ImGuiCond.FirstUseEver);
+        ImGui.SetNextWindowSize(new Vector2(460, 560), ImGuiCond.FirstUseEver);
         if (!ImGui.Begin("Fur Renderer", ref windowOpen)) { ImGui.End(); return; }
         var changed = false;
+        var pathsChanged = false;
+        var d = Defaults;
+        var isWall = config.Style == FurStyle.WallFur;
+
+        // Header: live status, GPU cost, master toggle, and one-click presets.
         ImGui.TextWrapped(status);
         ImGui.BeginDisabled(); // greyed; TextUnformatted because these hold '%'
         if (renderer is { PerfInfo: { Length: > 0 } perf }) ImGui.TextUnformatted(perf);
-        ImGui.TextUnformatted("Ctrl+click a slider to type a value, right-click a setting to reset it, hover for what it means.");
+        ImGui.TextUnformatted("Ctrl+click a slider to type a value, right-click to reset, hover for help.");
         ImGui.EndDisabled();
-        if (ImGui.Button("Export all settings"))
-        {
-            KeyValuePair<string, string>[] seen;
-            lock (diagLock) seen = lastDiag.OrderBy(p => p.Key, StringComparer.Ordinal).ToArray();
-#if DEV_TOOLS
-            var settings = debugCapture?.ForSaving(config) ?? config; // without the debug channel's overrides
-#else
-            var settings = config;
-#endif
-            try
-            {
-                ImGui.SetClipboardText(DiagnosticReport.Build(settings, Defaults, status, renderer?.PerfInfo, seen, pluginInterface, dataManager, gameConfig));
-                exportedAt = Environment.TickCount64;
-            }
-            catch (Exception ex)
-            {
-                log.Warning(ex, "Failed to export diagnostic report");
-            }
-        }
-        if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("Copies your settings and what the plugin sees (time of day, weather, zone, the game's graphics options, GPU,\nother plugins) to the clipboard. Paste it when you report a problem.");
-        if (exportedAt >= 0 && Environment.TickCount64 - exportedAt < 4000)
-        {
-            ImGui.SameLine();
-            ImGui.TextUnformatted("Copied to the clipboard.");
-        }
         ImGui.Separator();
 
-        var d = Defaults;
         changed |= Check("Enabled", () => config.Enabled, v => config.Enabled = v, d.Enabled, "Turn the fur on or off.");
-        changed |= Check("Other players", () => config.OtherPlayers, v => config.OtherPlayers = v, d.OtherPlayers,
-            "Also grow fur on other characters around you and on GPose actors. They only wear a fur mod on your screen when a sync plugin (Lightless, Mare, Snowcloak) applies their mods. Each coat costs about as much as your own (GPU time and ~230 MB of video memory); their fur stops at 8,000,000 strands in all (about nine coats) and more grows as others leave.");
-        if (ImGui.CollapsingHeader("Texture/Material Paths", ImGuiTreeNodeFlags.DefaultOpen))
-        {
-            for (int i = 0; i < config.FurTexturePaths.Count; i++)
-            {
-                changed |= InputText("##Path_" + i, () => config.FurTexturePaths[i], v => config.FurTexturePaths[i] = v);
-                ImGui.SameLine();
-                if (ImGui.Button($"Remove##RemovePath_{i}"))
-                {
-                    config.FurTexturePaths.RemoveAt(i);
-                    changed = true;
-                    i--; // Adjust index after removal
-                }
-            }
+        var activePreset = FurPresets.ActivePreset(config);
+        ImGui.SameLine(0, 16);
+        ImGui.BeginDisabled();
+        ImGui.TextUnformatted($"Preset: {activePreset?.Name ?? "Custom"}");
+        ImGui.EndDisabled();
 
-            ImGui.InputText("##New Path", ref newPath);
-            ImGui.SameLine();
-            if (ImGui.Button("Add Texture/Material Path") && !string.IsNullOrWhiteSpace(newPath) && !config.FurTexturePaths.Contains(newPath.Trim()))
+        for (var i = 0; i < FurPresets.All.Length; i++)
+        {
+            var preset = FurPresets.All[i];
+            if (i > 0) ImGui.SameLine();
+            var isActive = activePreset == preset;
+            if (isActive) ImGui.PushStyleColor(ImGuiCol.Button, ImGui.GetStyle().Colors[(int)ImGuiCol.ButtonActive]);
+            if (ImGui.Button(preset.Name))
             {
-                config.FurTexturePaths.Add(newPath.Trim());
-                newPath = "";
+                preset.ApplyTo(config);
                 changed = true;
             }
+            if (isActive) ImGui.PopStyleColor();
+            if (ImGui.IsItemHovered()) Tooltip(preset.Description);
         }
+        ImGui.Spacing();
 
-        if (ImGui.CollapsingHeader("Performance", ImGuiTreeNodeFlags.DefaultOpen))
+        if (ImGui.BeginTabBar("FurSettingsTabs"))
         {
-            const string density = " Higher: thicker, fuller fur, costs more. Lower: sparser fur, faster.";
-            changed |= Check("Only in GPose", () => config.OnlyInGpose, v => config.OnlyInGpose = v, d.OnlyInGpose,
-                "Show fur only in GPose. Saves all of its cost during normal play.");
-            changed |= Slider("Density", () => config.Density, v => config.Density = v, d.Density, 0f, 1f,
-                "How many of the coat's strands are drawn, in normal play and GPose." + density, 0, "%", 100f);
-            changed |= SliderInt("Strands per root", () => config.ChildCount, v => config.ChildCount = v, d.ChildCount, 1, 16,
-                "Each grown strand is drawn this many times, the extra ones placed around it. Higher: denser fur, costs about that many times more. 1 = no extras.");
-            ImGui.BeginDisabled();
-            ImGui.TextUnformatted($"Up close: {BaseStrandsPerCm2 * config.Density * config.ChildCount:F0} strands per cm².");
-            ImGui.EndDisabled();
-            changed |= Check("Strand cap", () => config.StrandCapEnabled, v => config.StrandCapEnabled = v, d.StrandCapEnabled,
-                "Limit how many strands one item grows. A larger item (a big or oddly scaled mod model) gets fewer, wider strands and a warning. Off: items grow in full, up to 16,000,000 strands, which can take gigabytes of memory. Changing it regrows the fur.");
-            changed |= InputInt("Most strands per item", () => config.StrandCap, v => config.StrandCap = v, d.StrandCap, FurGrower.MinStrandCap, FurGrower.MaxStrands,
-                "The strand cap. Higher: large items keep more of their density, costs more memory and GPU time. Lower: cheaper. Press Enter to apply; the fur then regrows.");
-            changed |= Check("Fewer strands far away", () => config.DistanceLod, v => config.DistanceLod = v, d.DistanceLod,
-                "Draw fewer but wider strands on far-away characters. Looks about the same from a distance and saves a lot of GPU time with many coats around.");
-            changed |= Slider("Full detail within", () => config.LodDistance, v => config.LodDistance = v, d.LodDistance, 0.5f, 20f,
-                "Characters closer than this always get every strand. Higher: full detail further out, costs more. Lower: saves sooner.", 1, " m");
-            changed |= Slider("Thin-out speed", () => config.LodBias, v => config.LodBias = v, d.LodBias, 0.25f, 3f,
-                "How quickly strands thin out beyond that distance. Higher: faster, but far fur gets clumpy. Lower: keeps more strands, costs more. 1 keeps the look about the same.");
-            changed |= Slider("Least density far away", () => config.LodMinDensity, v => config.LodMinDensity = v, d.LodMinDensity, 0.05f, 1f,
-                "Never thin out below this share of the density, however far away. Higher: far fur stays fuller. Lower: cheaper crowds.", 0, "%", 100f);
-            changed |= Check("Skip hidden strands", () => config.CullHiddenStrands, v => config.CullHiddenStrands = v, d.CullHiddenStrands,
-                "Don't draw strands you can't see (off screen, behind walls or behind other fur). Looks the same and roughly halves the cost; only turn off to troubleshoot.");
-            changed |= Check("8x anti-aliasing", () => config.Msaa8, v => config.Msaa8 = v, d.Msaa8,
-                "Smoother strand edges and see-through tips. Costs about 1.2 ms per frame more at 1440p; the difference is small.");
-            changed |= Slider("Temporal smoothing", () => config.TemporalSmoothing, v => config.TemporalSmoothing = v, d.TemporalSmoothing, 0f, 0.9f,
-                "Blends each frame with the previous ones so thin strands and tips don't flicker. Higher: calmer but softer, can smear in fast motion. Lower: sharper but more shimmer. 0 = off.", 0, "%", 100f);
-        }
+            if (ImGui.BeginTabItem("Look"))
+            {
+                changed |= Combo("Render style", () => (int)config.Style, v => config.Style = (FurStyle)v, (int)d.Style, StyleNames,
+                    "Classic: original Kajiya-Kay + AgX strand fur.\nWall Fur: multi-scale groomed pile with razor-fine rank-tapered needles and direct sRGB highlight roll-off.");
+                isWall = config.Style == FurStyle.WallFur;
 
-        if (ImGui.CollapsingHeader("Strand shape", ImGuiTreeNodeFlags.DefaultOpen))
-        {
-            changed |= Slider("Length", () => config.LengthScale, v => config.LengthScale = v, d.LengthScale, 0.2f, 3f,
-                "Higher: longer, shaggier fur. Lower: short, velvety fur. 1x = 2.5 to 5 cm (half that on the head and neck).", 2, "x");
-            changed |= Slider("Thickness", () => config.WidthScale, v => config.WidthScale = v, d.WidthScale, 0.2f, 5f,
-                "Higher: thicker strands, fuller and more solid fur. Lower: finer, wispier strands.", 2, "x");
-            changed |= Slider("Least thickness on screen", () => config.MinPixelWidth, v => config.MinPixelWidth = v, d.MinPixelWidth, 0.25f, 3f,
-                "Strands thinner than this on screen are drawn this thick but fainter, so far fur doesn't shimmer. Higher: calmer but softer from afar. Lower: crisper but more shimmer.", 2, " px");
-            changed |= Slider("Opacity", () => config.Opacity, v => config.Opacity = v, d.Opacity, 0f, 1f,
-                "Higher: solid fur you can't see through. Lower: see-through, airy fur.", 0, "%", 100f);
-            changed |= Slider("Droop", () => config.Gravity, v => config.Gravity = v, d.Gravity, 0f, 1.5f,
-                "How much strands hang down. Higher: heavy, flowing fur. 0: strands stand straight out from the surface.");
-            changed |= Slider("Tip taper", () => config.FadeStart, v => config.FadeStart = v, d.FadeStart, 0f, 0.95f,
-                "Where along the strand it starts to narrow towards its tip. Higher: blunt, full-width strands. Lower: soft, pointed tips.", 0, "%", 100f);
-            changed |= Slider("Scatter", () => config.ChildSpread, v => config.ChildSpread = v, d.ChildSpread, 0f, 0.01f,
-                "How far the extra strands ('Strands per root') spread around their root. Higher: even, fluffy coverage. Lower: strands clump into tufts.", 1, " mm", 1000f);
-            changed |= Check("Hair lies on the fur", () => config.HideBuriedStrands, v => config.HideBuriedStrands = v, d.HideBuriedStrands,
-                "Hair or a tail resting on the coat lies on top of the fur. Off: it sinks into the fur and shows through as dark streaks.");
-        }
+                Section("Shape");
+                if (isWall)
+                {
+                    changed |= Slider("Pile length", () => config.WallPileScale, v => config.WallPileScale = v, d.WallPileScale, 0.05f, 1.0f,
+                        "Length of the groomed wall pile. 10% = short velvet (~2.5-3.3 cm), 25% = plush pile (~6-8 cm), 100% = full scale.", 0, "%", 100f);
+                    changed |= Slider("Thickness", () => config.WidthScale, v => config.WidthScale = v, 1.0f, 0.2f, 3.0f,
+                        "Scales the needle width. 1.00x is the default needle thickness; higher makes fuller strands, lower makes finer needles.", 2, "x");
+                    changed |= Slider("Droop", () => config.Gravity, v => config.Gravity = v, d.Gravity, 0f, 1.5f,
+                        "Extra downward drape on top of Wall Fur's built-in natural groom droop. 0 = verbatim Wall Fur.");
+                    changed |= Slider("Scatter", () => config.ChildSpread, v => config.ChildSpread = v, d.ChildSpread, 0f, 0.01f,
+                        "How far the extra strands ('Strands per root') spread around their root. Higher: even coverage. Lower: tighter tufts.", 1, " mm", 1000f);
+                }
+                else
+                {
+                    changed |= Slider("Length", () => config.LengthScale, v => config.LengthScale = v, d.LengthScale, 0.2f, 3f,
+                        "Higher: longer, shaggier fur. Lower: short, velvety fur. 1x = 2.5 to 5 cm.", 2, "x");
+                    changed |= Slider("Thickness", () => config.WidthScale, v => config.WidthScale = v, d.WidthScale, 0.2f, 5f,
+                        "Higher: thicker strands, fuller and more solid fur. Lower: finer, wispier strands.", 2, "x");
+                    changed |= Slider("Least thickness on screen", () => config.MinPixelWidth, v => config.MinPixelWidth = v, d.MinPixelWidth, 0.25f, 3f,
+                        "Strands thinner than this on screen are drawn this thick but fainter, so far fur doesn't shimmer. Higher: calmer but softer from afar. Lower: crisper but more shimmer.", 2, " px");
+                    changed |= Slider("Opacity", () => config.Opacity, v => config.Opacity = v, d.Opacity, 0f, 1f,
+                        "Higher: solid fur you can't see through. Lower: see-through, airy fur.", 0, "%", 100f);
+                    changed |= Slider("Tip taper", () => config.FadeStart, v => config.FadeStart = v, d.FadeStart, 0f, 0.95f,
+                        "Where along the strand it starts to narrow towards its tip. Higher: blunt, full-width strands. Lower: soft, pointed tips.", 0, "%", 100f);
+                    changed |= Slider("Droop", () => config.Gravity, v => config.Gravity = v, d.Gravity, 0f, 1.5f,
+                        "How much strands hang down. Higher: heavy, flowing fur. 0: strands stand straight out from the surface.");
+                    changed |= Slider("Scatter", () => config.ChildSpread, v => config.ChildSpread = v, d.ChildSpread, 0f, 0.01f,
+                        "How far the extra strands ('Strands per root') spread around their root. Higher: even, fluffy coverage. Lower: strands clump into tufts.", 1, " mm", 1000f);
+                }
+                changed |= DisabledIf(!config.UseSceneDepth, () =>
+                    Check("Hair lies on the fur", () => config.HideBuriedStrands, v => config.HideBuriedStrands = v, d.HideBuriedStrands,
+                        "Hair or a tail resting on the coat lies on top of the fur. Off: it sinks into the fur and shows through as dark streaks. Requires 'Hide fur behind objects'."));
 
-        if (ImGui.CollapsingHeader("Colour and light", ImGuiTreeNodeFlags.DefaultOpen))
-        {
-            changed |= Check("Recolour undyed items", () => config.RecolorUndyed, v => config.RecolorUndyed = v, d.RecolorUndyed,
-                "Your undyed fur items take the fur colour below, so a whole outfit matches. Off: they keep the game's colour. Dyed items and other players' items always keep their own colours.");
-            changed |= Color("Fur colour", () => config.BaseColor, v => config.BaseColor = v, d.BaseColor,
-                "The colour of your undyed fur items while 'Recolour undyed items' is on.");
-            changed |= Slider("Game lighting", () => config.SceneLighting, v => config.SceneLighting = v, d.SceneLighting, 0f, 1f,
-                "How much the fur follows the game's lighting (sun, lamps, shadows). Higher: fits into the scene. Lower: lit evenly by the plugin's own light, the same everywhere.", 0, "%", 100f);
-            changed |= Slider("Smooth shadows", () => config.SceneSmoothing, v => config.SceneSmoothing = v, d.SceneSmoothing, 0f, 1f,
-                "Evens out the game's shadows over the length of the fur. Higher: soft shading without dark blotches. Lower: follows every small shadow the game puts on the coat underneath.", 0, "%", 100f);
-            changed |= Slider("Game lighting strength", () => config.SceneGain, v => config.SceneGain = v, d.SceneGain, 0.5f, 10f,
-                "Brightness of the fur under the game's lighting. Higher: brighter. Lower: darker.", 2, "x");
-            changed |= Slider("Exposure", () => config.Exposure, v => config.Exposure = v, d.Exposure, 0.1f, 8f,
-                "Overall brightness of the fur. Higher: brighter. Lower: darker.", 2, "x");
-            changed |= Slider("Root brightness", () => config.RootDarken, v => config.RootDarken = v, d.RootDarken, 0f, 1f,
-                "How much light reaches deep into the fur. Higher: evenly bright fur. Lower: dark roots, more depth and contrast.", 0, "%", 100f);
-            changed |= Slider("Depth colour", () => config.Absorption, v => config.Absorption = v, d.Absorption, 0f, 6f,
-                "Deep fur gets darker and richer in colour, like real fur. Higher: stronger, more saturated shadows near the roots. 0 = off.");
-            changed |= Check("Partings", () => config.FacingDepthEnabled, v => config.FacingDepthEnabled = v, d.FacingDepthEnabled,
-                "Extra depth colour where you look straight down into the fur (partings, swirls), as in the reference renders. Off: fur facing you keeps the colour of the rest, without a dark line that follows the camera.");
-            changed |= Slider("Partings strength", () => config.FacingDepth, v => config.FacingDepth = v, d.FacingDepth, 0f, 10f,
-                "How dark the partings get while 'Partings' is on. Higher: darker, more visible partings. About 4x matches the reference renders.", 1, "x");
-            changed |= Slider("Undercoat", () => config.UndercoatDarken, v => config.UndercoatDarken = v, d.UndercoatDarken, 0f, 1f,
-                "Brightness of the surface under the fur, which shows through gaps. Higher: brighter gaps. Lower: darker gaps, more depth. Barely visible when the fur is dense (GPose).", 2, "x fur colour");
-            changed |= Slider("Strand variation", () => config.HueJitter, v => config.HueJitter = v, d.HueJitter, 0f, 0.5f,
-                "Random brightness per strand. Higher: more natural, varied fur. Lower: one even colour.", 0, "%", 100f);
-            changed |= Slider("Sheen", () => config.Specular, v => config.Specular = v, d.Specular, 0f, 1f,
-                "The soft shine on the fur. Higher: glossier. Lower: matte.", 0, "%", 100f);
-            changed |= Slider("Soft lighting", () => config.SurfaceLighting, v => config.SurfaceLighting = v, d.SurfaceLighting, 0f, 1f,
-                "Higher: soft, plush lighting. Lower: every strand lit on its own, more defined and stringy, like hair.", 0, "%", 100f);
-            changed |= Slider("Film look", () => config.AgxToneMap, v => config.AgxToneMap = v, d.AgxToneMap, 0f, 1f,
-                "Higher: softer, filmic brights that don't blow out to white (as in the reference renders). Lower: plainer, punchier colours.", 0, "%", 100f);
-            changed |= Slider("Gamma", () => config.OutputGamma, v => config.OutputGamma = v, d.OutputGamma, 1f, 3f,
-                "How the game's picture is read for its lighting, and the fur's midtone curve while 'Film look' is below 100%. Higher: darker fur. Leave at default unless the fur looks washed out or too dark.");
-            changed |= Color("Ambient light", () => config.AmbientColor, v => config.AmbientColor = v, d.AmbientColor,
-                "The plugin's own fill light, which keeps shadowed fur from going black.");
-            changed |= Slider("Key light", () => config.LightIntensity, v => config.LightIntensity = v, d.LightIntensity, 0f, 3f,
-                "Strength of the light on each strand, from the game's sun by day and moon at night. Higher: brighter highlights and sheen.", 2, "x");
-        }
+                Section("Colour");
+                changed |= Check("Recolour undyed items", () => config.RecolorUndyed, v => config.RecolorUndyed = v, d.RecolorUndyed,
+                    "Your undyed fur items take the fur colour below, so a whole outfit matches. Off: they keep the game's colour. Dyed items and other players' items always keep their own colours.");
+                changed |= DisabledIf(!config.RecolorUndyed, () =>
+                    Color("Fur colour", () => config.BaseColor, v => config.BaseColor = v, d.BaseColor,
+                        "The colour of your undyed fur items while 'Recolour undyed items' is on."));
+                if (!isWall)
+                {
+                    changed |= Slider("Root brightness", () => config.RootDarken, v => config.RootDarken = v, d.RootDarken, 0f, 1f,
+                        "How much light reaches deep into the fur. Higher: evenly bright fur. Lower: dark roots, more depth and contrast.", 0, "%", 100f);
+                    changed |= Slider("Depth colour", () => config.Absorption, v => config.Absorption = v, d.Absorption, 0f, 6f,
+                        "Deep fur gets darker and richer in colour, like real fur. Higher: stronger, more saturated shadows near the roots. 0 = off.");
+                    changed |= Check("Partings", () => config.FacingDepthEnabled, v => config.FacingDepthEnabled = v, d.FacingDepthEnabled,
+                        "Extra depth colour where you look straight down into the fur (partings, swirls), as in the reference renders. Off: fur facing you keeps the colour of the rest, without a dark line that follows the camera.");
+                    changed |= DisabledIf(!config.FacingDepthEnabled, () =>
+                        Slider("Partings strength", () => config.FacingDepth, v => config.FacingDepth = v, d.FacingDepth, 0f, 10f,
+                            "How dark the partings get while 'Partings' is on. Higher: darker, more visible partings. About 4x matches the reference renders.", 1, "x"));
+                    changed |= Slider("Undercoat", () => config.UndercoatDarken, v => config.UndercoatDarken = v, d.UndercoatDarken, 0f, 1f,
+                        "Brightness of the surface under the fur, which shows through gaps. Higher: brighter gaps. Lower: darker gaps, more depth. Barely visible when the fur is dense.", 2, "x fur colour");
+                    changed |= Slider("Strand variation", () => config.HueJitter, v => config.HueJitter = v, d.HueJitter, 0f, 0.5f,
+                        "Random brightness per strand. Higher: more natural, varied fur. Lower: one even colour.", 0, "%", 100f);
+                }
+                ImGui.EndTabItem();
+            }
 
-        if (ImGui.CollapsingHeader("Advanced / troubleshooting"))
-        {
-            ImGui.TextWrapped("Leave these at their defaults unless something looks wrong.");
-            changed |= Check("Hide fur behind objects", () => config.UseSceneDepth, v => config.UseSceneDepth = v, d.UseSceneDepth,
-                "Fur is hidden behind walls, other characters and your own body. Off: fur draws over everything.");
-            changed |= Slider("Root depth tolerance", () => config.DepthBiasMeters, v => config.DepthBiasMeters = v, d.DepthBiasMeters, 0f, 0.1f,
-                "Raise if fur roots flicker or vanish against the item's own surface. Too high: fur shows through things in front of it.", 1, " cm", 100f);
-            changed |= Check("Draw over the UI", () => config.BackBufferBind == 0, v => config.BackBufferBind = v ? 0 : -1, d.BackBufferBind == 0,
-                "Draw the fur last, over the game's UI, instead of under it. Turn on only if fur flickers or is missing with other overlay or ReShade plugins.");
-            changed |= Check("Changing dither", () => config.TemporalDither, v => config.TemporalDither = v, d.TemporalDither,
-                "Change the strands' see-through pattern every frame. With 'Temporal smoothing' this averages out to softer fur; without it, it sparkles.");
+            if (ImGui.BeginTabItem("Lighting"))
+            {
+                Section("Scene lighting");
+                changed |= Slider("Game lighting", () => config.SceneLighting, v => config.SceneLighting = v, d.SceneLighting, 0f, 1f,
+                    "How much the fur follows the game's lighting (sun, lamps, shadows). Higher: fits into the scene. Lower: lit evenly by the plugin's own light, the same everywhere.", 0, "%", 100f);
+                changed |= DisabledIf(config.SceneLighting <= 0f, () =>
+                    Slider("Game lighting strength", () => config.SceneGain, v => config.SceneGain = v, d.SceneGain, 0.5f, 10f,
+                        "Brightness of the fur under the game's lighting. Higher: brighter. Lower: darker.", 2, "x"));
+                changed |= DisabledIf(config.SceneLighting <= 0f || !config.UseSceneDepth, () =>
+                    Slider("Smooth shadows", () => config.SceneSmoothing, v => config.SceneSmoothing = v, d.SceneSmoothing, 0f, 1f,
+                        "Evens out the game's shadows over the length of the fur. Higher: soft shading without dark blotches. Lower: follows every small shadow the game puts on the coat underneath.", 0, "%", 100f));
+
+                Section("Shading & tone");
+                changed |= Slider("Key light", () => config.LightIntensity, v => config.LightIntensity = v, d.LightIntensity, 0f, 3f,
+                    "Strength of the light on each strand, from the game's sun by day and moon at night. Higher: brighter highlights and sheen.", 2, "x");
+                if (isWall)
+                {
+                    changed |= Slider("Scene gamma", () => config.OutputGamma, v => config.OutputGamma = v, d.OutputGamma, 1f, 3f,
+                        "How the game's picture is decoded for its scene lighting and re-encoded into Wall Fur's display space. Leave at 2.20 unless the fur looks washed out or too dark.");
+                    ImGui.BeginDisabled();
+                    ImGui.TextWrapped("Wall Fur uses built-in multi-scale velvet crevices, silk sheen, and highlight roll-off.");
+                    ImGui.EndDisabled();
+                }
+                else
+                {
+                    changed |= Slider("Sheen", () => config.Specular, v => config.Specular = v, d.Specular, 0f, 1f,
+                        "The soft shine on the fur. Higher: glossier. Lower: matte.", 0, "%", 100f);
+                    changed |= Slider("Soft lighting", () => config.SurfaceLighting, v => config.SurfaceLighting = v, d.SurfaceLighting, 0f, 1f,
+                        "Higher: soft, plush lighting. Lower: every strand lit on its own, more defined and stringy, like hair.", 0, "%", 100f);
+                    changed |= Color("Ambient light", () => config.AmbientColor, v => config.AmbientColor = v, d.AmbientColor,
+                        "The plugin's own fill light, which keeps shadowed fur from going black.");
+                    changed |= Slider("Exposure", () => config.Exposure, v => config.Exposure = v, d.Exposure, 0.1f, 8f,
+                        "Overall brightness of the fur. Higher: brighter. Lower: darker.", 2, "x");
+                    changed |= Slider("Film look", () => config.AgxToneMap, v => config.AgxToneMap = v, d.AgxToneMap, 0f, 1f,
+                        "Higher: softer, filmic brights that don't blow out to white (as in the reference renders). Lower: plainer, punchier colours.", 0, "%", 100f);
+                    changed |= Slider("Gamma", () => config.OutputGamma, v => config.OutputGamma = v, d.OutputGamma, 1f, 3f,
+                        "How the game's picture is read for its lighting, and the fur's midtone curve while 'Film look' is below 100%. Higher: darker fur. Leave at default unless the fur looks washed out or too dark.");
+                }
+                ImGui.EndTabItem();
+            }
+
+            if (ImGui.BeginTabItem("Performance"))
+            {
+                Section("Density & quality");
+                const string density = " Higher: thicker, fuller fur, costs more. Lower: sparser fur, faster.";
+                changed |= Check("Only in GPose", () => config.OnlyInGpose, v => config.OnlyInGpose = v, d.OnlyInGpose,
+                    "Show fur only in GPose. Saves all of its cost during normal play.");
+                changed |= Check("Other players", () => config.OtherPlayers, v => config.OtherPlayers = v, d.OtherPlayers,
+                    "Also grow fur on other characters around you and on GPose actors. They only wear a fur mod on your screen when a sync plugin (Lightless, Mare, Snowcloak) applies their mods. Each coat costs about as much as your own (GPU time and ~230 MB of video memory); their fur stops at 8,000,000 strands in all (about nine coats) and more grows as others leave.");
+                changed |= Slider("Density", () => config.Density, v => config.Density = v, d.Density, 0f, 1f,
+                    "How many of the coat's strands are drawn, in normal play and GPose." + density, 0, "%", 100f);
+                changed |= SliderInt("Strands per root", () => config.ChildCount, v => config.ChildCount = v, d.ChildCount, 1, 16,
+                    "Each grown strand is drawn this many times, the extra ones placed around it. Higher: denser fur, costs about that many times more. 1 = no extras.");
+                ImGui.BeginDisabled();
+                ImGui.TextUnformatted($"Up close: {BaseStrandsPerCm2 * config.Density * config.ChildCount:F0} strands per cm².");
+                ImGui.EndDisabled();
+                changed |= Check("8x anti-aliasing", () => config.Msaa8, v => config.Msaa8 = v, d.Msaa8,
+                    "Smoother strand edges and fine tips. Costs about 1.2 ms per frame more at 1440p.");
+                changed |= Slider("Temporal smoothing", () => config.TemporalSmoothing, v => config.TemporalSmoothing = v, d.TemporalSmoothing, 0f, 0.9f,
+                    "Blends each frame with the previous ones so thin strands and tips don't flicker. Higher: calmer but softer, can smear in fast motion. Lower: sharper but more shimmer. 0 = off.", 0, "%", 100f);
+
+                Section("Distance LOD");
+                changed |= Check("Fewer strands far away", () => config.DistanceLod, v => config.DistanceLod = v, d.DistanceLod,
+                    "Draw fewer but wider strands on far-away characters. Looks about the same from a distance and saves a lot of GPU time with many coats around.");
+                changed |= DisabledIf(!config.DistanceLod, () =>
+                {
+                    var c = false;
+                    c |= Slider("Full detail within", () => config.LodDistance, v => config.LodDistance = v, d.LodDistance, 0.5f, 20f,
+                        "Characters closer than this always get every strand. Higher: full detail further out, costs more. Lower: saves sooner.", 1, " m");
+                    c |= Slider("Thin-out speed", () => config.LodBias, v => config.LodBias = v, d.LodBias, 0.25f, 3f,
+                        "How quickly strands thin out beyond that distance. Higher: faster, but far fur gets clumpy. Lower: keeps more strands, costs more. 1 keeps the look about the same.");
+                    c |= Slider("Least density far away", () => config.LodMinDensity, v => config.LodMinDensity = v, d.LodMinDensity, 0.05f, 1f,
+                        "Never thin out below this share of the density, however far away. Higher: far fur stays fuller. Lower: cheaper crowds.", 0, "%", 100f);
+                    return c;
+                });
+
+                Section("Memory & culling");
+                changed |= Check("Strand cap", () => config.StrandCapEnabled, v => config.StrandCapEnabled = v, d.StrandCapEnabled,
+                    "Limit how many strands one item grows. A larger item (a big or oddly scaled mod model) gets fewer, wider strands and a warning. Off: items grow in full, up to 16,000,000 strands, which can take gigabytes of memory. Changing it regrows the fur.");
+                changed |= DisabledIf(!config.StrandCapEnabled, () =>
+                    InputInt("Most strands per item", () => config.StrandCap, v => config.StrandCap = v, d.StrandCap, FurGrower.MinStrandCap, FurGrower.MaxStrands,
+                        "The strand cap. Higher: large items keep more of their density, costs more memory and GPU time. Lower: cheaper. Press Enter to apply; the fur then regrows."));
+                changed |= Check("Skip hidden strands", () => config.CullHiddenStrands, v => config.CullHiddenStrands = v, d.CullHiddenStrands,
+                    "Don't draw strands you can't see (off screen, behind walls or behind other fur). Looks the same and roughly halves the cost; only turn off to troubleshoot.");
+                ImGui.EndTabItem();
+            }
+
+            if (ImGui.BeginTabItem("Detection"))
+            {
+                ImGui.TextWrapped("Items using any texture or material path listed below automatically grow fur.");
+                if (config.FurTexturePaths.Count == 0)
+                {
+                    ImGui.Spacing();
+                    ImGui.TextWrapped("No paths configured yet — add a mod's fur texture or material path below.");
+                }
+                ImGui.Spacing();
+                for (int i = 0; i < config.FurTexturePaths.Count; i++)
+                {
+                    var edited = InputText("##Path_" + i, () => config.FurTexturePaths[i], v => config.FurTexturePaths[i] = v);
+                    pathsChanged |= edited;
+                    changed |= edited;
+                    ImGui.SameLine();
+                    if (ImGui.Button($"Remove##RemovePath_{i}"))
+                    {
+                        config.FurTexturePaths.RemoveAt(i);
+                        pathsChanged = true;
+                        changed = true;
+                        i--;
+                    }
+                }
+                ImGui.InputText("##New Path", ref newPath);
+                ImGui.SameLine();
+                if (ImGui.Button("Add Path") && !string.IsNullOrWhiteSpace(newPath) && !config.FurTexturePaths.Contains(newPath.Trim()))
+                {
+                    config.FurTexturePaths.Add(newPath.Trim());
+                    newPath = "";
+                    pathsChanged = true;
+                    changed = true;
+                }
+                ImGui.EndTabItem();
+            }
+
+            if (ImGui.BeginTabItem("Advanced"))
+            {
+                ImGui.TextWrapped("Leave these at their defaults unless something looks wrong.");
+                Section("Compatibility & depth");
+                changed |= Check("Hide fur behind objects", () => config.UseSceneDepth, v => config.UseSceneDepth = v, d.UseSceneDepth,
+                    "Fur is hidden behind walls, other characters and your own body. Off: fur draws over everything.");
+                changed |= DisabledIf(!config.UseSceneDepth, () =>
+                    Slider("Root depth tolerance", () => config.DepthBiasMeters, v => config.DepthBiasMeters = v, d.DepthBiasMeters, 0f, 0.1f,
+                        "Raise if fur roots flicker or vanish against the item's own surface. Too high: fur shows through things in front of it.", 1, " cm", 100f));
+                changed |= Check("Draw over the UI", () => config.BackBufferBind == 0, v => config.BackBufferBind = v ? 0 : -1, d.BackBufferBind == 0,
+                    "Draw the fur last, over the game's UI, instead of under it. Turn on only if fur flickers or is missing with other overlay or ReShade plugins.");
+                if (!isWall)
+                {
+                    changed |= Check("Changing dither", () => config.TemporalDither, v => config.TemporalDither = v, d.TemporalDither,
+                        "Change the strands' see-through pattern every frame. With 'Temporal smoothing' this averages out to softer fur; without it, it sparkles.");
+                }
 #if DEV_TOOLS
-            changed |= Check("Show strands in magenta", () => config.DebugSolid, v => config.DebugSolid = v, d.DebugSolid,
-                "Draws every strand solid magenta to see where fur is placed.");
+                changed |= Check("Show strands in magenta", () => config.DebugSolid, v => config.DebugSolid = v, d.DebugSolid,
+                    "Draws every strand solid magenta to see where fur is placed.");
 #endif
-            if (ImGui.Button("Regrow fur")) reloadItems = true;
-            ImGui.SameLine();
+
+                Section("Actions & diagnostics");
+                if (ImGui.Button("Regrow fur")) reloadItems = true;
+                ImGui.SameLine();
 #if DEV_TOOLS
-            if (ImGui.Button("Log one frame")) traceRequested = true;
-            ImGui.SameLine();
+                if (ImGui.Button("Log one frame")) traceRequested = true;
+                ImGui.SameLine();
 #endif
-            if (ImGui.Button("Reset all settings")) { CopyDefaults(); changed = true; }
+                if (ImGui.Button("Reset all settings")) { CopyDefaults(); changed = true; }
+
+                ImGui.Spacing();
+                if (ImGui.Button("Export all settings"))
+                {
+                    KeyValuePair<string, string>[] seen;
+                    lock (diagLock) seen = lastDiag.OrderBy(p => p.Key, StringComparer.Ordinal).ToArray();
+#if DEV_TOOLS
+                    var settings = debugCapture?.ForSaving(config) ?? config; // without the debug channel's overrides
+#else
+                    var settings = config;
+#endif
+                    try
+                    {
+                        ImGui.SetClipboardText(DiagnosticReport.Build(settings, Defaults, status, renderer?.PerfInfo, seen, pluginInterface, dataManager, gameConfig));
+                        exportedAt = Environment.TickCount64;
+                    }
+                    catch (Exception ex)
+                    {
+                        log.Warning(ex, "Failed to export diagnostic report");
+                    }
+                }
+                if (ImGui.IsItemHovered())
+                    Tooltip("Copies your settings and what the plugin sees (time of day, weather, zone, the game's graphics options, GPU,\nother plugins) to the clipboard. Paste it when you report a problem.");
+                if (exportedAt >= 0 && Environment.TickCount64 - exportedAt < 4000)
+                {
+                    ImGui.SameLine();
+                    ImGui.TextUnformatted("Copied to the clipboard.");
+                }
+                ImGui.EndTabItem();
+            }
+
+            ImGui.EndTabBar();
         }
+
         if (changed)
         {
-            GenerateFurPaths();
+            if (pathsChanged) GenerateFurPaths();
             // A save that throws (the file held by antivirus or a backup) ended this draw handler before End: Dalamud then shows
             // its error window instead, and the render thread kept drawing the last snapshot (fur frozen in its old pose).
             try
@@ -1038,6 +1148,40 @@ public sealed unsafe class Plugin : IDalamudPlugin
             }
         }
         ImGui.End();
+    }
+
+    private static void Section(string title)
+    {
+        ImGui.Spacing();
+        ImGui.BeginDisabled();
+        ImGui.TextUnformatted(title);
+        ImGui.EndDisabled();
+        ImGui.Separator();
+    }
+
+    private static bool DisabledIf(bool disabled, Func<bool> draw)
+    {
+        if (disabled) ImGui.BeginDisabled();
+        var result = draw();
+        if (disabled) ImGui.EndDisabled();
+        return result;
+    }
+
+    private static bool Combo(string label, Func<int> get, Action<int> set, int initial, string[] items, string help)
+    {
+        var v = get();
+        var changed = ImGui.Combo(label, ref v, items, items.Length);
+        if (changed) set(v);
+        return HelpAndReset(label, help, items[Math.Clamp(initial, 0, items.Length - 1)], () => set(initial)) | changed;
+    }
+
+    private static void Tooltip(string help)
+    {
+        ImGui.BeginTooltip();
+        ImGui.PushTextWrapPos(ImGui.GetFontSize() * 24);
+        ImGui.TextUnformatted(help);
+        ImGui.PopTextWrapPos();
+        ImGui.EndTooltip();
     }
 
     private void CopyDefaults()
@@ -1109,14 +1253,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
     // For the control just drawn: its explanation on hover and a right-click menu that resets it. True when reset.
     private static bool HelpAndReset(string label, string help, string initial, Action reset)
     {
-        if (ImGui.IsItemHovered())
-        {
-            ImGui.BeginTooltip();
-            ImGui.PushTextWrapPos(ImGui.GetFontSize() * 24);
-            ImGui.TextUnformatted(help);
-            ImGui.PopTextWrapPos();
-            ImGui.EndTooltip();
-        }
+        if (ImGui.IsItemHovered()) Tooltip(help);
         // An explicit id: a colour editor leaves no item id of its own for the popup.
         if (!ImGui.BeginPopupContextItem(label + "##reset", ImGuiPopupFlags.MouseButtonRight)) return false;
         var clicked = ImGui.MenuItem($"Reset to default ({initial})");

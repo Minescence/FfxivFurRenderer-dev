@@ -103,7 +103,7 @@ cbuffer Frame : register(b0)
     uint RecolorUndyed;    float TemporalBlend; uint HideBuried; float SceneSmoothing;   // RecolorUndyed: items in Hikari's undyed colour take BaseColor; TemporalBlend: PSTemporal's weight of this frame (1 = no history); HideBuried: see VSMain; SceneSmoothing: see SceneLit
     row_major float4x4 LastViewProj;
     uint SeenBase;         uint SeenDrawn;     uint2 SurfaceLightSize;   // seen-strand feedback: see LastSeen; SurfaceLight's size
-    float2 SceneJitter;    float2 FramePad;    // SceneJitter: pixels the game's frame (and its depth) is shifted from ViewProj this frame (TAA, upscalers)
+    float2 SceneJitter;    uint FurStyle;      float WallPileScale;      // SceneJitter: pixels shifted (TAA/upscalers); FurStyle: 0 = Classic, 1 = Wall Fur; WallPileScale: 0.10..0.25 etc.
 };
 
 struct VsOut
@@ -397,7 +397,15 @@ bool StrandVisible(uint strand, float4x4 m)
     // keeps its length, so drooping ones need one around the root.
     float reach = Gravity > 0 ? 1.1 : 0.55;
     float radius = length(grown) * reach + (ChildSpread + Points[strand * 4].w * WidthScale * max(3.0, CoverageScale)) * scale;
-    float4 c = mul(float4(mul(float4(rootModel, 1), m).xyz + grown * (1.1 - reach), 1), ViewProj);
+    float3 center = mul(float4(rootModel, 1), m).xyz + grown * (1.1 - reach);
+    if (FurStyle == 1u)
+    {
+        // Wall Fur strands bend in any tangential direction up to ~0.48 * WallPileScale metres from the root.
+        float wallLen = 0.48 * WallPileScale * scale;
+        radius = max(radius, wallLen * 1.15 + (ChildSpread + 0.005 * WidthScale) * scale);
+        center = mul(float4(rootModel, 1), m).xyz;
+    }
+    float4 c = mul(float4(center, 1), ViewProj);
     float nearest = c.w - radius;
     if (nearest <= 0.2) // reaches the game's near plane (0.1 m) or behind the camera: projected bounds don't hold
         return true;
@@ -1067,4 +1075,406 @@ float PSDepth(float4 pos : SV_Position) : SV_Depth
             nearest = d;
     }
     return nearest;
+}
+
+// ============================================================================
+// Wall Fur style (rest-space multi-scale groomed pile, direct sRGB display-space
+// Gouraud lighting + highlight roll-off, rank-tapered razor needles). Kept in
+// separate entry points so Classic mode stays exact.
+// ============================================================================
+uint WallHash32(uint a)
+{
+    a ^= a >> 16u; a *= 0x7feb352du;
+    a ^= a >> 15u; a *= 0x846ca68bu;
+    return a ^ (a >> 16u);
+}
+
+float WallRand01(uint i)
+{
+    return float(WallHash32(i)) / 4294967296.0;
+}
+
+static const float3 WallVault = float3(-0.3617, 0.9045, -0.2261);
+
+// Highlight roll-off in direct sRGB display space.
+// lightFur == 0 (all dark dyes) keeps the dark-velvet knee/slope; high-albedo light fur uses a non-clipping filmic shoulder
+// (asymptote 1.0 from knee 0.62) with stronger hue preservation so sunlit white keeps crisp 3D locks and pink stays pink.
+float3 WallRollOff(float3 c, float lightFur)
+{
+    float top = max(c.r, max(c.g, c.b));
+    float red = smoothstep(0.62, 0.84, (c.r - max(c.g, c.b)) / max(top, 0.001));
+    float glare = red * max(0.0, c.r - 0.13);
+    float calm = 1.0 - (glare - glare / (1.0 + 3.0 * glare)) / max(c.r, 0.001);
+    c *= float3(calm, lerp(1.0, calm, 0.8), lerp(1.0, calm, 0.62));
+    top = max(c.r, max(c.g, c.b));
+    if (lightFur <= 0.0)
+    {
+        if (top < 0.6) return c;
+        float3 over = max(c - 0.6, 0.0);
+        float3 each = c - over + over / (1.0 + 1.7 * over);
+        return lerp(each, c * (max(each.r, max(each.g, each.b)) / top), 0.5);
+    }
+    float knee = lerp(0.6, 0.62, lightFur);
+    if (top < knee) return c;
+    float slope = lerp(1.7, 1.0 / (1.0 - 0.62), lightFur);
+    float3 over = max(c - knee, 0.0);
+    float3 each = c - over + over / (1.0 + slope * over);
+    return lerp(each, c * (max(each.r, max(each.g, each.b)) / top), lerp(0.5, 0.78, lightFur));
+}
+
+// Multi-scale rest-space wall groom field.
+void WallGroomField(float3 groom, out float3 wave, out float3 curl, out float3 whorl, out float locks, out float tuft, out float3 guide, out float3 lockVec)
+{
+    wave = groom * 2.7 + 1.6 * sin(groom.zxy * 1.7 + groom.yzx * 0.74);
+    curl = sin(wave + sin(wave.yzx * 1.7)) + 0.22 * cos(groom.yzx * 15.0 + wave.zxy);
+    whorl = sin(groom * 10.0 + 2.4 * curl.zxy + wave);
+    locks = dot(whorl, 0.32.xxx) + 0.32 * cos(dot(groom, float3(19.0, 9.0, 13.0)) + wave.y * 3.0);
+    tuft = dot(curl, 0.33.xxx);
+    guide = sin(groom.yzx * 24.0 + wave + sin(groom.zxy * 17.0));
+    const float3x3 ASKEW = float3x3(
+        0.675,  0.494, -0.548,
+       -0.270,  0.857,  0.439,
+        0.687, -0.148,  0.712);
+    lockVec = sin(mul(groom, ASKEW) * 78.0 + 2.1 * guide + wave.zxy);
+}
+
+// High-albedo multiple-scattering factor: strictly 0 for dark dyes (sLuma <= 0.40: Jet Black, Soot Black, Ruby Red,
+// Dalamud Red, deep navy/wine/green) so dark colours remain bit-for-bit untouched, ramping smoothly for pastels and white.
+float WallLightFactor(float3 srgb)
+{
+    return smoothstep(0.40, 0.82, dot(srgb, Luminance));
+}
+
+// Live FFXIV dye adapted to Wall Fur's direct sRGB pile colour space.
+// Dark dyes keep deep velvet crevices; light/pastel dyes use Beer-Lambert chromatic core deepening (deepens pink into
+// rich rose in crevices while keeping white clean silver-white, eliminating grey/brown blotches).
+float3 WallDye(float3 linearRgb, float pigment, float trim, float t, out float3 srgbOut, out float lightFur)
+{
+    float3 srgb = pow(saturate(linearRgb), 1.0 / 2.2);
+    srgbOut = srgb;
+    float sLuma = dot(srgb, Luminance);
+    lightFur = WallLightFactor(srgb);
+
+    // Dark path (fast path when lightFur == 0: zero extra ALU, dark dyes stay untouched).
+    float coreFloorDark = lerp(0.26, 0.54, smoothstep(0.25, 0.85, sLuma));
+    float corePowDark = lerp(1.55, 1.15, smoothstep(0.25, 0.85, sLuma));
+    float3 darkCore = pow(max(srgb, 1e-4), corePowDark) * coreFloorDark;
+    float glintScale = smoothstep(0.02, 0.14, max(srgb.r, max(srgb.g, srgb.b)));
+    if (lightFur <= 0.0)
+    {
+        float3 coat = lerp(darkCore, srgb * 1.06, saturate(pigment));
+        float3 warmTip1 = lerp(srgb, float3(1.0, 0.88, 0.82), 0.45);
+        float3 warmTip2 = lerp(srgb, float3(1.0, 0.94, 0.88), 0.65);
+        coat += warmTip1 * (0.16 * glintScale * smoothstep(0.67, 1.0, trim) * t * t);
+        coat += warmTip2 * (0.28 * glintScale * smoothstep(0.97, 1.0, trim) * t);
+        return coat;
+    }
+
+    // High-albedo multiple-scattering core & tip: chromatic deepening keeps pastel pink vivid and white clean silver.
+    float3 lightCore = pow(max(srgb, 1e-4), 2.35) * 0.78;
+    float3 core = lerp(darkCore, lightCore, lightFur);
+    float3 tipCoat = lerp(srgb * 1.06, pow(max(srgb, 1e-4), 1.25) * 1.08, lightFur);
+    // Keep macro lock-tonal pattern gentler on light fur so white/pastel coats do not develop dark blotches.
+    float pig = lerp(saturate(pigment), lerp(0.32, 1.0, saturate(pigment)), lightFur);
+    float3 coat = lerp(core, tipCoat, pig);
+
+    float3 tipTint1 = lerp(float3(1.0, 0.88, 0.82), float3(1.0, 0.99, 0.99), lightFur);
+    float3 tipTint2 = lerp(float3(1.0, 0.94, 0.88), float3(1.0, 1.0, 1.0), lightFur);
+    float3 warmTip1 = lerp(srgb, tipTint1, lerp(0.45, 0.55, lightFur));
+    float3 warmTip2 = lerp(srgb, tipTint2, lerp(0.65, 0.75, lightFur));
+    coat += warmTip1 * (lerp(0.16, 0.11, lightFur) * glintScale * smoothstep(0.67, 1.0, trim) * t * t);
+    coat += warmTip2 * (lerp(0.28, 0.18, lightFur) * glintScale * smoothstep(0.97, 1.0, trim) * t);
+    return coat;
+}
+
+// Display-space pile lighting with energy-balanced multiple scattering for light fur:
+// raises shadow/ambient fill while moderating directional swing & sheen so night white stays bright and sunlit white never blows out.
+float3 WallLightPile(float3 coat, float3 n, float3 tangent, float3 v, float3 l, float power, float bounce, float t, float lightFur)
+{
+    float th = dot(tangent, normalize(l + v));
+    float sheen = pow(max(0.0, 1.0 - th * th), 3.0);
+    float scatter = sqrt(max(0.0, 1.0 - pow(abs(dot(tangent, l)), 2.0)));
+    float rim = pow(max(0.0, 1.0 - abs(dot(n, v))), 2.0);
+    float above = smoothstep(-0.85, 0.95, dot(n, WallVault));
+    if (lightFur <= 0.0)
+    {
+        float wrap = max(0.0, 0.21 + 0.79 * dot(n, l));
+        float3 lit = coat * ((0.09 + 0.085 * bounce) * (0.45 + 0.75 * above) + power * (0.13 + 0.59 * wrap + 0.43 * scatter))
+                     + float3(0.008, 0.002, 0.007);
+        float3 sheenCol = lerp(coat * 1.15, float3(1.0, 0.86, 0.80), 0.55);
+        lit += sheenCol * power * (0.29 * sheen + 0.12 * rim) * (0.4 + 0.6 * t);
+        lit += lerp(coat * 0.18, float3(0.17, 0.032, 0.046), 0.20) * rim * bounce;
+        return lit;
+    }
+
+    float wrapFloor = lerp(0.21, 0.46, lightFur);
+    float wrap = max(0.0, wrapFloor + (1.0 - wrapFloor) * dot(n, l));
+    float ambBase = lerp(0.09, 0.34, lightFur);
+    float ambVault = lerp(0.45 + 0.75 * above, 0.74 + 0.38 * above, lightFur);
+    float dirFill = lerp(0.13, 0.22, lightFur);
+    float dirWrap = lerp(0.59, 0.42, lightFur);
+    float dirScatter = lerp(0.43, 0.34, lightFur);
+    float3 lit = coat * ((ambBase + 0.085 * bounce) * ambVault + power * (dirFill + dirWrap * wrap + dirScatter * scatter))
+                 + float3(0.008, 0.002, 0.007) * (1.0 - lightFur);
+    float3 sheenTarget = lerp(float3(1.0, 0.86, 0.80), float3(1.0, 0.99, 1.0), lightFur);
+    float3 sheenCol = lerp(coat * lerp(1.15, 1.05, lightFur), sheenTarget, lerp(0.55, 0.45, lightFur));
+    lit += sheenCol * power * (lerp(0.29, 0.16, lightFur) * sheen + lerp(0.12, 0.10, lightFur) * rim) * (0.4 + 0.6 * t);
+    lit += lerp(lerp(coat * 0.18, float3(0.17, 0.032, 0.046), 0.20), coat * 0.20, lightFur) * rim * bounce;
+    return lit;
+}
+
+struct VsOutWall
+{
+    float4 pos : SV_Position;
+    float4 lastClip : LASTCLIP;
+    float3 wallShade : WALLSHADE; // final roll-off'd display colour when rootLit > 0, else unscaled pre-SceneLit colour
+    nointerpolation uint strand : STRAND;
+    nointerpolation float rootLit : ROOTLIT;
+    nointerpolation float gain : GAIN;
+    nointerpolation float brightest : BRIGHTEST;
+    nointerpolation float lightFur : LIGHTFUR;
+};
+
+VsOutWall VSMainWall(uint vid : SV_VertexID, uint instance : SV_InstanceID)
+{
+    uint i = vid >> 1;
+    float side = (vid & 1) ? 1.0 : -1.0;
+    uint strand = VisibleStrands[instance / ChildCount], child = instance % ChildCount;
+    uint uniqueId = strand * ChildCount + child;
+    uint k = uniqueId * 7u + WallHash32(strand ^ (child * 2654435761u));
+
+    float3 rootOrig = Points[strand * 4].xyz;
+    float3 origTipVec = Points[strand * 4 + 3].xyz - rootOrig;
+    float origLen = length(origTipVec);
+    float3 nBind = origLen > 1e-5 ? origTipVec / origLen : float3(0, 1, 0);
+
+    float3 rootModel = rootOrig;
+    if (child > 0)
+    {
+        float3 a = normalize(cross(nBind, abs(nBind.y) < 0.9 ? float3(0, 1, 0) : float3(1, 0, 0)));
+        float angle = 6.2831853 * WallRand01(k + 11u);
+        rootModel += (a * cos(angle) + cross(nBind, a) * sin(angle)) * ChildSpread * sqrt(WallRand01(k + 5u));
+    }
+
+    StrandMatrix sm = StrandMatrices[strand];
+    float4x4 m = float4x4(float4(sm.r0, 0), float4(sm.r1, 0), float4(sm.r2, 0), float4(sm.r3, 1));
+    float3 rootWorld = mul(float4(rootModel, 1), m).xyz;
+    float3 nWorld = normalize(mul(float4(nBind, 0), m).xyz);
+    float4 surface = float4(f16tof32(sm.color.x), f16tof32(sm.color.x >> 16), f16tof32(sm.color.y), f16tof32(sm.color.y >> 16));
+
+    float3 wave, curl, whorl, guide, lockVec;
+    float locks, tuft;
+    WallGroomField(rootModel, wave, curl, whorl, locks, tuft, guide, lockVec);
+
+    float trim = WallRand01(k + 2u);
+    float guard = smoothstep(0.86, 1.0, trim);
+    float3 rand3 = float3(WallRand01(k + 3u), WallRand01(k + 4u), WallRand01(k + 5u)) - 0.5;
+
+    float3 bend = 0.37 * curl + 0.16 * guide + 0.15 * cross(nBind, whorl) + 0.14 * rand3 - 0.105 * lockVec;
+    bend += float3(0.0, -0.19, 0.065);
+    bend -= nBind * dot(nBind, bend);
+
+    float pile = (0.24 + 0.085 * abs(nWorld.y))
+               * (0.64 + 0.40 * trim + 0.105 * tuft + 0.23 * guard + 0.14 * locks + 0.058 * dot(lockVec, guide))
+               * WallPileScale;
+
+    float t = i / 3.0;
+    float3 pBind = rootModel + pile * t * (nBind + t * bend);
+    float3 tanBind = normalize(nBind + 2.0 * t * bend);
+
+    float3 p = mul(float4(pBind, 1), m).xyz;
+    float3 tangent = normalize(mul(float4(tanBind, 0), m).xyz);
+    float3 tipWorld = mul(float4(rootModel + pile * (nBind + bend), 1), m).xyz - rootWorld;
+    if (Gravity > 0.0)
+    {
+        float3 v = p - rootWorld;
+        float d = length(v);
+        if (d > 1e-6)
+        {
+            v.y -= Gravity * d * t * 1.5;
+            float vl = length(v);
+            p = rootWorld + (vl > 1e-6 ? v / vl : float3(0, -1, 0)) * d;
+        }
+        float td = length(tipWorld);
+        if (td > 1e-6)
+        {
+            tipWorld.y -= Gravity * td * 1.5;
+            float tl = length(tipWorld);
+            tipWorld = (tl > 1e-6 ? tipWorld / tl : float3(0, -1, 0)) * td;
+        }
+    }
+
+    float3 toCam = CameraPos - p;
+    float dist = length(toCam);
+    float3 vDir = toCam / max(dist, 1e-5);
+    float3 sideDir = cross(vDir, tangent);
+    float sideLen = length(sideDir);
+    sideDir = sideLen > 1e-5 ? sideDir / sideLen : float3(1, 0, 0);
+
+    // Rank-tapered needle width scaled by CoverageScale (density/LOD/child compensation) and WidthScale.
+    float spacing = rsqrt(457575.0 / max(CoverageScale, 0.25));
+    float rank = WallRand01(k + 19u);
+    float halfWidth = max(spacing * (0.34 - 0.12 * trim) * WidthScale, 0.35 * dist / ViewportSize.y);
+    halfWidth *= (1.0 + 0.7 * pow(abs(dot(nWorld, vDir)), 8.0)) * (1.0 - smoothstep(0.38, 1.0, rank));
+    halfWidth *= (1.0 - t * t);
+
+    VsOutWall o;
+    float3 worldPos = p + sideDir * side * halfWidth;
+    o.pos = mul(float4(worldPos, 1), ViewProj);
+
+    float4x4 last = float4x4(float4(sm.l0, 0), float4(sm.l1, 0), float4(sm.l2, 0), float4(sm.l3, 1));
+    float3 lastRoot = mul(float4(rootModel, 1), last).xyz;
+    float3 lastPoint = mul(float4(pBind, 1), last).xyz;
+    if (Gravity > 0.0)
+    {
+        float3 lv = lastPoint - lastRoot;
+        float ld = length(lv);
+        if (ld > 1e-6)
+        {
+            lv.y -= Gravity * ld * t * 1.5;
+            float lvl = length(lv);
+            lastPoint = lastRoot + (lvl > 1e-6 ? lv / lvl : float3(0, -1, 0)) * ld;
+        }
+    }
+    o.lastClip = mul(float4(lastPoint + worldPos - p, 1), LastViewProj);
+    o.strand = uniqueId;
+    o.gain = surface.a;
+    o.brightest = asfloat(sm.color.z);
+
+    float4 rootClip = mul(float4(rootWorld, 1), ViewProj);
+    float3 root = float3((rootClip.xy / rootClip.w * float2(0.5, -0.5) + 0.5) * ViewportSize, rootClip.w);
+    bool rootSeen = all(root.xy >= 4) && all(root.xy < ViewportSize - 4) && root.z > 0
+        && !(UseSceneDepth != 0 && LinearDepth(SceneDepth.Load(int3(root.xy * DepthUvScale, 0))) < root.z - OwnSurface);
+    bool smoothed = !rootSeen && UseSceneDepth != 0 && all(root.xy >= 0) && all(root.xy < ViewportSize) && root.z > 0;
+    bool useScene = HasSceneColor != 0 && SceneLighting > 0;
+    bool rootUsable = !useScene || rootSeen || smoothed;
+    o.rootLit = rootUsable ? 1.0 : 0.0;
+
+    float pigment = 0.47 + 0.31 * sin(wave.x * 0.5 + wave.z * 0.27) + 0.16 * tuft + 0.22 * locks;
+    float3 srgb;
+    float lightFur;
+    float3 coat = WallDye(surface.rgb, pigment, trim, t, srgb, lightFur);
+    o.lightFur = lightFur;
+    float bounce = 0.5 + 0.5 * sin(p.z * 0.71 + p.x * 0.39 + sin(p.y * 0.85));
+    float power = 0.95 * LightIntensity;
+    float3 lit = WallLightPile(coat, nWorld, tangent, vDir, normalize(LightDir), power, bounce, t, lightFur);
+    if (lightFur <= 0.0)
+    {
+        lit *= (0.93 + 0.16 * tuft + 0.09 * locks);
+        lit *= (0.23 + 0.98 * t) * (0.76 + 0.46 * WallRand01(k + 6u));
+    }
+    else
+    {
+        float lockShade = 0.93 + 0.16 * tuft + 0.09 * locks;
+        lit *= lerp(lockShade, 0.96 + 0.09 * tuft + 0.06 * locks, lightFur);
+        float rootFloor = lerp(0.23, 0.56, lightFur);
+        float rootSlope = lerp(0.98, 0.56, lightFur);
+        float randVar = lerp(0.76 + 0.46 * WallRand01(k + 6u), 0.87 + 0.26 * WallRand01(k + 6u), lightFur);
+        lit *= (rootFloor + rootSlope * t) * randVar;
+        // Beer-Lambert chromatic root deepening for light pastel dyes (keeps pastel pink rich rose at roots, neutral on white).
+        lit *= lerp(1.0.xxx, pow(max(srgb, 1e-4), 0.75 * (1.0 - t)), lightFur);
+    }
+
+    [branch] if (rootUsable)
+    {
+        float3 rootLight = 1.0;
+        [branch] if (useScene)
+            rootLight = SceneLit(1.0, root.xy, rootSeen ? root.z : 0, o.gain, o.brightest, root.z);
+        lit *= pow(max(rootLight, 0.0), 1.0 / OutputGamma);
+        o.wallShade = saturate(WallRollOff(max(lit, 0.0), lightFur));
+    }
+    else
+    {
+        // Root lies off-screen: PSMainWall applies SceneLit at the fragment's screen pixel and rolls off.
+        o.wallShade = max(lit, 0.0);
+    }
+
+    float aboveRoot = root.z - LinearDepth(SceneDepth.Load(int3(root.xy * DepthUvScale, 0)));
+    float4 tipClip = mul(float4(rootWorld + tipWorld, 1), ViewProj);
+    float2 tipPx = (tipClip.xy / tipClip.w * float2(0.5, -0.5) + 0.5) * ViewportSize;
+    float aboveTipRoot = root.z - LinearDepth(SceneDepth.Load(int3(tipPx * DepthUvScale, 0)));
+    bool underItself = HasSceneColor != 0 && UseSceneDepth != 0 && SurfaceLight.SampleLevel(LinearClamp, root.xy / ViewportSize, 0).y > 0.5;
+    if (HideBuried != 0 && UseSceneDepth != 0 && !underItself && all(root.xy >= 0) && all(root.xy < ViewportSize) && aboveRoot > OwnSurface && aboveRoot < 0.05 * LengthScale
+        && tipClip.w > 0 && all(tipPx >= 0) && all(tipPx < ViewportSize) && aboveTipRoot > OwnSurface && aboveTipRoot < 0.05 * LengthScale)
+        o.pos = 0;
+    return o;
+}
+
+float4 PSMainWall(VsOutWall i, uint geometry : SV_Coverage, out uint coverage : SV_Coverage, out float2 motion : SV_Target1,
+                  out uint strandId : SV_Target2) : SV_Target
+{
+    coverage = geometry;
+    motion = MotionOf(i.lastClip, i.pos.xy);
+    strandId = SeenBase + i.strand / ChildCount + 1;
+    if (BehindScene(i.pos))
+        discard;
+    if (DebugSolid != 0)
+        return float4(1, 0, 1, 1);
+    [branch] if (i.rootLit > 0)
+        return float4(i.wallShade, 1.0);
+    float3 sceneLin = SceneLit(1.0, i.pos.xy, 0, i.gain, i.brightest, LinearDepth(i.pos.z));
+    return float4(saturate(WallRollOff(max(i.wallShade * pow(max(sceneLin, 0.0), 1.0 / OutputGamma), 0.0), i.lightFur)), 1.0);
+}
+
+struct UnderOutWall
+{
+    float4 pos : SV_Position;
+    float3 world : WORLDPOS;
+    float3 normal : NORMAL;
+    nointerpolation uint material : MATERIAL;
+    float2 uv : TEXCOORD;
+    float4 lastClip : LASTCLIP;
+    float3 restPos : RESTPOS;
+};
+
+UnderOutWall VSUnderWall(uint vid : SV_VertexID)
+{
+    MeshVertex v = MeshVertices[vid];
+    float4x4 m = SkinMatrix(MeshSkins[vid], 0);
+    UnderOutWall o;
+    o.world = mul(float4(v.position, 1), m).xyz;
+    o.lastClip = mul(float4(mul(float4(v.position, 1), SkinMatrix(MeshSkins[vid], MaxBones)).xyz, 1), LastViewProj);
+    o.normal = mul(float4(v.normal, 0), m).xyz;
+    o.pos = mul(float4(o.world, 1), ViewProj);
+    uint2 surface = MeshSurfaces[vid];
+    o.material = surface.x;
+    o.uv = UnpackUv(surface.y);
+    o.restPos = v.position;
+    return o;
+}
+
+float4 PSUnderWall(UnderOutWall i, out float2 motion : SV_Target1, out uint strandId : SV_Target2) : SV_Target
+{
+    motion = MotionOf(i.lastClip, i.pos.xy);
+    strandId = 0;
+    if (BehindScene(i.pos))
+        discard;
+    float3 n = normalize(i.normal);
+    float3 v = normalize(CameraPos - i.world);
+    if (dot(n, v) < 0) n = -n;
+    float brightest;
+    float4 surface = SurfaceColor(i.material, i.uv, ddx(i.uv), ddy(i.uv), true, brightest);
+    float3 wave, curl, whorl, guide, lockVec;
+    float locks, tuft;
+    WallGroomField(i.restPos, wave, curl, whorl, locks, tuft, guide, lockVec);
+    float pigment = 0.47 + 0.31 * sin(wave.x * 0.5 + wave.z * 0.27) + 0.16 * tuft + 0.22 * locks;
+    float3 srgb;
+    float lightFur;
+    float3 coat = WallDye(surface.rgb, pigment, 0.25, 0.25, srgb, lightFur);
+    float bounce = 0.5 + 0.5 * sin(i.world.z * 0.71 + i.world.x * 0.39 + sin(i.world.y * 0.85));
+    float power = 0.95 * LightIntensity;
+    float3 lit = WallLightPile(coat, n, n, v, normalize(LightDir), power, bounce, 0.25, lightFur);
+    if (lightFur <= 0.0)
+    {
+        lit *= 0.50 * (0.93 + 0.16 * tuft + 0.09 * locks);
+    }
+    else
+    {
+        float lockShade = 0.93 + 0.16 * tuft + 0.09 * locks;
+        lit *= lerp(0.50 * lockShade, 0.78 * (0.96 + 0.09 * tuft + 0.06 * locks), lightFur);
+        lit *= lerp(1.0.xxx, pow(max(srgb, 1e-4), 0.65), lightFur);
+    }
+    float3 sceneLin = SceneLit(1.0, i.pos.xy, LinearDepth(i.pos.z), surface.a, brightest, LinearDepth(i.pos.z));
+    lit *= pow(max(sceneLin, 0.0), 1.0 / OutputGamma);
+    return float4(saturate(WallRollOff(max(lit, 0.0), lightFur)), 1.0);
 }
