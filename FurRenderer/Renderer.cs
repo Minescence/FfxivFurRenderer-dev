@@ -764,7 +764,8 @@ internal sealed unsafe class Renderer : IDisposable
     /// <param name="gameLight">The game's sun or moon (<see cref="GameInterop.KeyLightDirection"/>), null for the configured direction. A
     /// parameter so the renderer reads no game memory and can replay captured frames offline (FurRenderer.Tests ReplayTests).</param>
     public void Draw(ID3D11DeviceContext* ctx, ID3D11Texture2D* backBuffer, ID3D11ShaderResourceView* sceneDepth, ID3D11ShaderResourceView* sceneAlbedo,
-        Vector2 depthSize, List<FurDraw> draws, Matrix4x4 view, Matrix4x4 proj, Vector2 jitter, Vector3? gameLight, int childCount, Configuration cfg)
+        Vector2 depthSize, List<FurDraw> draws, Matrix4x4 view, Matrix4x4 proj, Vector2 jitter, Vector3? gameLight, int childCount, Configuration cfg,
+        bool skipTemporal = false)
     {
         FinishTableReads(ctx);
         if (draws.Count == 0) return;
@@ -808,8 +809,9 @@ internal sealed unsafe class Renderer : IDisposable
             LightDir = light,
             LightIntensity = cfg.LightIntensity,
             BaseColor = cfg.BaseColor, // RecolorUndyed is per item: BindMaterials
-            // Without a recent result (none yet, resized, or the fur not drawn for a while), start from this frame.
-            TemporalBlend = historyTime != 0 && (IgnoreHistoryTimeout || Stopwatch.GetElapsedTime(historyTime).TotalSeconds < 0.5) ? 1f - Math.Clamp(cfg.TemporalSmoothing, 0f, 0.9f) : 1f,
+            // Without a recent result (none yet, resized, or the fur not drawn for a while), or when the game's own TAA/upscaler
+            // resolves jittered HDR fur downstream, start from this frame without Catmull-Rom feedback blending.
+            TemporalBlend = !skipTemporal && historyTime != 0 && (IgnoreHistoryTimeout || Stopwatch.GetElapsedTime(historyTime).TotalSeconds < 0.5) ? 1f - Math.Clamp(cfg.TemporalSmoothing, 0f, 0.9f) : 1f,
             RootDarken = cfg.RootDarken,
             UndercoatDarken = cfg.UndercoatDarken,
             AmbientColor = cfg.AmbientColor,
@@ -1139,7 +1141,7 @@ internal sealed unsafe class Renderer : IDisposable
         var historySrv = historyFlip ? historySrv1 : historySrv0;
         var lastSrv = historyFlip ? historySrv0 : historySrv1;
         historyFlip = !historyFlip;
-        historyTime = Stopwatch.GetTimestamp();
+        historyTime = skipTemporal ? 0 : Stopwatch.GetTimestamp();
         lastViewProj = fc.ViewProj;
         ctx->OMSetRenderTargets(1, &historyRtv, null);
         ctx->OMSetBlendState(blend, blendFactor, 0xFFFFFFFF);

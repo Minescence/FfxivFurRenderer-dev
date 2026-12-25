@@ -215,8 +215,9 @@ public sealed unsafe class Plugin : IDalamudPlugin
     private bool DrawAtPresent => config.BackBufferBind == 0 || setTargetHook == null || detourFailed;
     private bool sawDepthBind;
     private bool sawLighting;
-    private bool sawHdrAfterLighting;
     private bool drewHdrThisFrame;
+    private Texture* currentRt0;
+    private int sceneTaaFrames;
 
     // Present runs after all of the frame's render commands: close out the per-frame bind counter and trace here.
     private void OnDraw()
@@ -328,6 +329,37 @@ public sealed unsafe class Plugin : IDalamudPlugin
         }
     }
 
+    // Stage 7's furblur.shpk Pass 1 (0xC7FFFFFF) runs unconditionally on RTM+0x068 right before Stage 8 (0xC8000000):
+    // it copies RTM+0x068 -> RTM+0x258 and runs a directional blur sampling t4 = RTM+0x258 and t5 = GBuffer[4].
+    // Stage 5's subsurfaceblur targets RTM+0x058 (not hdrScene) and binds SubsurfaceKernel in t5; Stage 6's bg_composite
+    // overwrites t4 with LightSpecular and binds GBuffer[4] at t9. Checking that RTM+0x258 and GBuffer[4] are both currently
+    // bound in PS SRVs 0..7 uniquely identifies the end of furblur Pass 1 without fragile pass-count assumptions.
+    private bool FurBlurPass1JustFinished(RenderTargetManager* rtm, Texture* hdrScene)
+    {
+        if (!GameInterop.TryGetFurBlurCopyTarget(rtm, hdrScene, out var furBlurCopy))
+            return false;
+        var gb4 = rtm->GBuffers[4].Value;
+        if (gb4 == null || gb4->D3D11ShaderResourceView == null)
+            return false;
+        if (!interop.TryGetDevice(out _, out var ctx))
+            return false;
+        var copySrv = (ID3D11ShaderResourceView*)furBlurCopy->D3D11ShaderResourceView;
+        var gb4Srv = (ID3D11ShaderResourceView*)gb4->D3D11ShaderResourceView;
+        var srvs = stackalloc ID3D11ShaderResourceView*[8];
+        for (var i = 0; i < 8; i++) srvs[i] = null;
+        ctx->PSGetShaderResources(0, 8, srvs);
+        bool hasCopy = false, hasGb4 = false;
+        for (var i = 0; i < 8; i++)
+        {
+            var s = srvs[i];
+            if (s == null) continue;
+            if (s == copySrv) hasCopy = true;
+            if (s == gb4Srv) hasGb4 = true;
+            s->Release();
+        }
+        return hasCopy && hasGb4;
+    }
+
     private void DrawAroundSetTarget(ImmediateContext* self, RenderCommandSetTarget* command)
     {
         try
@@ -336,40 +368,43 @@ public sealed unsafe class Plugin : IDalamudPlugin
             if (!DrawAtPresent) ReleaseRetired();
             var rtm = RenderTargetManager.Instance();
             var rt = command->RenderTargets[0].Value;
-            if (rtm != null && rt != null)
+            if (rtm != null)
             {
                 var isSceneDepth = command->DepthBuffer != null && (command->DepthBuffer == rtm->DepthStencil || command->DepthBuffer == rtm->SwapChainDepthStencil);
-                if (rt == rtm->GBuffers[0].Value && isSceneDepth)
+                if (rt != null && rt == rtm->GBuffers[0].Value && isSceneDepth)
                 {
                     // Start of a new frame's opaque GBuffer pass: reset per-frame pass markers.
                     sawLighting = false;
-                    sawHdrAfterLighting = false;
                     drewHdrThisFrame = false;
                     sawDepthBind = false;
                 }
                 else
                 {
-                    var lightDiffuse = *(Texture**)((byte*)rtm + 0x058);
-                    var semiLightDiffuse = *(Texture**)((byte*)rtm + 0x0D0);
-                    if (rt == lightDiffuse || rt == rtm->SemitransparentGBuffers[0].Value || rt == semiLightDiffuse)
-                        sawLighting = true;
+                    if (rt != null)
+                    {
+                        var lightDiffuse = *(Texture**)((byte*)rtm + 0x058);
+                        var semiLightDiffuse = *(Texture**)((byte*)rtm + 0x0D0);
+                        if (rt == lightDiffuse || rt == rtm->SemitransparentGBuffers[0].Value || rt == semiLightDiffuse)
+                            sawLighting = true;
+                    }
 
                     if (config.DrawBeforeEffects && !DrawAtPresent && sawLighting && !drewHdrThisFrame
-                        && GameInterop.TryGetHdrSceneTarget(rtm, out var hdrScene))
+                        && GameInterop.TryGetHdrSceneTarget(rtm, out var hdrScene)
+                        && currentRt0 == hdrScene
+                        && FurBlurPass1JustFinished(rtm, hdrScene))
                     {
-                        if (rt == hdrScene && isSceneDepth)
-                        {
-                            sawHdrAfterLighting = true;
-                        }
-                        else if (sawHdrAfterLighting && (rt != hdrScene || command->DepthBuffer == null))
-                        {
-                            // Opaque deferred lighting composite into RTM+0x068 just completed; inject fur before
-                            // transparents, spell VFX, underwater fog/refraction, bloom, tone-mapping, and nameplates.
-                            sawHdrAfterLighting = false;
-                            drewHdrThisFrame = true;
-                            Interlocked.Increment(ref triggersWindow);
-                            SafeRenderFur((ID3D11Texture2D*)hdrScene->D3D11Texture2D, isHdrScene: true);
-                        }
+                        // Stage 7's furblur Pass 1 (0xC7FFFFFF) just finished blurring native fur in RTM+0x068; inject our
+                        // fur now so the game's fur blur never smears our strands, while still drawing before Stage 8+
+                        // transparents, refraction copy (0xC9040000), spell VFX, underwater verticalfog (0xCA400000),
+                        // bloom, tone-mapping, DLAA/DLSS/TSCMAA, and nameplates.
+                        drewHdrThisFrame = true;
+                        Interlocked.Increment(ref triggersWindow);
+#if DEV_TOOLS
+                        if (trace != null)
+                            lock (diagLock)
+                                trace?.Add("  <= fur injected (HDR post-furblur)");
+#endif
+                        SafeRenderFur((ID3D11Texture2D*)hdrScene->D3D11Texture2D, isHdrScene: true);
                     }
                 }
             }
@@ -405,6 +440,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
         }
 
         originalSetTarget?.Invoke(self, command);
+        currentRt0 = command->RenderTargets[0].Value;
         try
         {
             var rtm = RenderTargetManager.Instance();
@@ -836,13 +872,19 @@ public sealed unsafe class Plugin : IDalamudPlugin
         if (draws.Count == 0) { status = snap.Growing > 0 ? "growing fur" : "waiting for fur"; return; }
         // In the HDR scene buffer (pre-upscale/pre-TAA), opaque geometry and DepthStencil carry ProjectionMatrix2's jitter.
         // Using the same jittered projection aligns fur 1:1 with DepthStencil (zero relative jitter) and feeds DLAA/DLSS/FSR.
+        // When the game's temporal AA/upscaler is active (non-zero projection jitter), bypass our own PSTemporal pass:
+        // otherwise ViewProj vs LastViewProj turns frame-to-frame Halton jitter into motion every frame, blurring static fur
+        // through a recursive Catmull-Rom feedback loop before DLAA/DLSS/TSCMAA runs a second temporal pass on top.
+        if (snap.Jitter != Vector2.Zero) sceneTaaFrames = 30;
+        else if (sceneTaaFrames > 0) sceneTaaFrames--;
+        var skipTemporal = isHdrScene && sceneTaaFrames > 0;
         var (view, proj) = (snap.View, isHdrScene ? snap.ProjJittered : snap.Proj);
         var jitter = isHdrScene ? Vector2.Zero : snap.Jitter;
         if (!interop.TryGetBackBuffer(out var backBuffer)) { status = "no back buffer"; return; }
         if (boundTarget != null)
         {
             Diag("target", isHdrScene
-                ? $"HDR scene target 0x{(nint)boundTarget:X} (pre-VFX/post-process)"
+                ? $"HDR scene target 0x{(nint)boundTarget:X} (post-furblur, pre-VFX; temporal {(skipTemporal ? "game TAA" : "own")})"
                 : boundTarget == backBuffer
                     ? "bound kernel back buffer == swap chain buffer 0"
                     : $"bound kernel back buffer 0x{(nint)boundTarget:X} != swap chain buffer 0 0x{(nint)backBuffer:X}; drawing into the bound one");
@@ -868,7 +910,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
                 catch (Exception ex) when (ex is InvalidOperationException or NotSupportedException or IOException or UnauthorizedAccessException) { debugCapture.ReplayDone("replay failed: " + ex.Message); }
             }
 #endif
-            renderer.Draw(context, backBuffer, depth, albedo, new Vector2(dw, dh), draws, view, proj, jitter, gameLight, config.ChildCount, config);
+            renderer.Draw(context, backBuffer, depth, albedo, new Vector2(dw, dh), draws, view, proj, jitter, gameLight, config.ChildCount, config, skipTemporal);
             Interlocked.Increment(ref furDraws);
 #if DEV_TOOLS
             if (replay != null)
@@ -1167,7 +1209,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
                     2, MsaaNames,
                     "Multisampling in the fur layer. Higher smooths fine strand tips and Classic stochastic transparency at higher GPU/VRAM cost. Off (1x) or 2x/4x is much faster in Wall Fur mode.");
                 changed |= Slider("Temporal smoothing", () => config.TemporalSmoothing, v => config.TemporalSmoothing = v, d.TemporalSmoothing, 0f, 0.9f,
-                    "Blends each frame with the previous ones so thin strands and tips don't flicker. Higher: calmer but softer, can smear in fast motion. Lower: sharper but more shimmer. 0 = off.", 0, "%", 100f);
+                    "Blends each frame with the previous ones so thin strands and tips don't flicker. Higher: calmer but softer, can smear in fast motion. Lower: sharper but more shimmer. 0 = off. Automatically bypassed when drawing before effects with game temporal AA (DLAA/DLSS/TSCMAA) active, which resolves the fur instead.", 0, "%", 100f);
 
                 Section("Distance LOD");
                 changed |= Check("Fewer strands far away", () => config.DistanceLod, v => config.DistanceLod = v, d.DistanceLod,

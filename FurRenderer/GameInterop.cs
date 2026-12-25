@@ -275,6 +275,30 @@ internal sealed unsafe class GameInterop : IDisposable
         return true;
     }
 
+    /// <summary>
+    /// Scratch HDR copy buffer (RenderTargetManager+0x258) that FFXIV's Stage 7 furblur Pass 1 (0xC7FFFFFF) copies the HDR
+    /// scene colour buffer (+0x068) into and binds alongside GBuffer[4] when blurring native fur. Validated against
+    /// <paramref name="hdrScene"/> dimensions, format, and SRV presence so a struct offset shift safely falls back.
+    /// </summary>
+    public static bool TryGetFurBlurCopyTarget(RenderTargetManager* rtm, Texture* hdrScene, out Texture* furBlurCopy)
+    {
+        furBlurCopy = null;
+        const int furBlurCopyOffset = 0x258;
+        if (rtm == null || hdrScene == null || hdrScene->D3D11Texture2D == null
+            || sizeof(RenderTargetManager) < furBlurCopyOffset + sizeof(nint))
+            return false;
+        var candidate = *(Texture**)((byte*)rtm + furBlurCopyOffset);
+        if (candidate == null || candidate == hdrScene || candidate->D3D11Texture2D == null || candidate->D3D11ShaderResourceView == null)
+            return false;
+        D3D11_TEXTURE2D_DESC cDesc, hDesc;
+        ((ID3D11Texture2D*)candidate->D3D11Texture2D)->GetDesc(&cDesc);
+        ((ID3D11Texture2D*)hdrScene->D3D11Texture2D)->GetDesc(&hDesc);
+        if (cDesc.SampleDesc.Count != 1 || cDesc.Width != hDesc.Width || cDesc.Height != hDesc.Height || cDesc.Format != hDesc.Format)
+            return false;
+        furBlurCopy = candidate;
+        return true;
+    }
+
     /// <summary>World->view and view->clip of the camera that rendered the current scene (normal and GPose).</summary>
     /// <remarks>
     /// Source: Graphics.Scene.CameraManager.CurrentCamera->RenderCamera (Render.Camera). View is ViewMatrix with M44 forced to 1

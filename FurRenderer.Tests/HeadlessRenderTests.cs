@@ -494,6 +494,86 @@ public sealed unsafe class HeadlessRenderTests(GpuFixture fixture, ITestOutputHe
         }
     }
 
+    [Fact]
+    public void Hdr_jittered_projection_with_skipTemporal_preserves_static_sharpness()
+    {
+        var patch = TestDataBuilder.BuildQuadPatch(0, new(0, 1.0f, 0), 0.55f, 0.75f, segs: 4);
+        var asset = FurGrower.Grow(TestDataBuilder.BuildV6Mdl(["j_kosi"], [patch]), 1u, uint.MaxValue, 4_000_000)!;
+        using var bench = new MiniScene(fixture.Gpu, Width, Height);
+        using var mat = new TestMaterial(fixture.Gpu, RubyRed, RubyRed);
+        using var renderer = new Renderer(fixture.Gpu.Device, Replay.Shaders) { IgnoreHistoryTimeout = true };
+        using var buffers = renderer.CreateBuffers(asset);
+        var draws = new List<FurDraw> { new(buffers, [Matrix4x4.Identity], mat.Srvs, 1f, false) };
+        var cam = LookAt(new(0.0f, 1.0f, 0.95f), new(0, 1.0f, 0));
+        var proj = ReverseZProj(Width, Height);
+        var sun = Vector3.Normalize(new(-0.35f, 0.55f, 0.75f));
+
+        static double Sharpness(Image img)
+        {
+            double sum = 0; int n = 0;
+            for (int y = Height / 4; y < 3 * Height / 4; y++)
+                for (int x = Width / 4; x < 3 * Width / 4; x++)
+                {
+                    float L(int px, int py) { int o = (py * Width + px) * 4; return 0.2126f * img.Rgba[o] + 0.7152f * img.Rgba[o + 1] + 0.0722f * img.Rgba[o + 2]; }
+                    float gx = L(x + 1, y) - L(x - 1, y), gy = L(x, y + 1) - L(x, y - 1);
+                    float lap = 4 * L(x, y) - L(x - 1, y) - L(x + 1, y) - L(x, y - 1) - L(x, y + 1);
+                    sum += Math.Sqrt(gx * gx + gy * gy) + Math.Abs(lap);
+                    n++;
+                }
+            return sum / n;
+        }
+
+        Image RunSequence(bool jitterProj, bool skipTemporal)
+        {
+            var cfg = new Configuration { Style = FurStyle.WallFur, WallPileScale = 0.1f, TemporalSmoothing = 0.9f };
+            cfg.SetMsaaSamples(2);
+            renderer.ResetTemporalHistory();
+            renderer.FrameIndex = 100;
+            Image last = null!;
+            for (int f = 0; f < 16; f++)
+            {
+                var j = HaltonJitter(f, Width, Height);
+                var p = proj;
+                if (jitterProj) { p.M31 += j.X; p.M32 += j.Y; }
+                bench.DrawScene(cam, proj, j, sun, [(asset, RubyRed, RubyRed)], []);
+                renderer.Draw(fixture.Gpu.Context, bench.BackBuffer, bench.DepthView, bench.AlbedoView, new(Width, Height), draws, cam, p, jitterProj ? Vector2.Zero : j, sun, cfg.ChildCount, cfg, skipTemporal);
+                last = fixture.Gpu.ReadImage(bench.BackBuffer);
+            }
+            return last;
+        }
+
+        var unjitteredSharp = Sharpness(RunSequence(jitterProj: false, skipTemporal: false));
+        var feedbackBlurredSharp = Sharpness(RunSequence(jitterProj: true, skipTemporal: false));
+        var skipTemporalSharp = Sharpness(RunSequence(jitterProj: true, skipTemporal: true));
+        output.WriteLine($"Static sharpness (16 Halton frames): unjittered={unjitteredSharp:F3}, jittered+PSTemporal={feedbackBlurredSharp:F3}, jittered+skipTemporal={skipTemporalSharp:F3}");
+
+        // Without skipTemporal, frame-to-frame Halton jitter in ProjJittered triggers Catmull-Rom feedback blur.
+        Assert.True(feedbackBlurredSharp < unjitteredSharp * 0.5, $"Expected jittered PSTemporal feedback blur below 50% of unjittered ({unjitteredSharp:F3}), got {feedbackBlurredSharp:F3}");
+        // With skipTemporal (game TAA resolves downstream), static sharpness stays intact.
+        Assert.True(skipTemporalSharp > feedbackBlurredSharp * 2.5, $"Expected skipTemporal sharpness ({skipTemporalSharp:F3}) far above feedback blur ({feedbackBlurredSharp:F3})");
+        Assert.True(skipTemporalSharp >= unjitteredSharp * 0.95, $"Expected skipTemporal sharpness ({skipTemporalSharp:F3}) to match or exceed unjittered ({unjitteredSharp:F3})");
+
+        // Switching back from skipTemporal=true to skipTemporal=false must start from fresh history (zero stale-history bleed).
+        var cfgBack = new Configuration { Style = FurStyle.WallFur, WallPileScale = 0.1f, TemporalSmoothing = 0.9f };
+        cfgBack.SetMsaaSamples(2);
+        bench.DrawScene(cam, proj, Vector2.Zero, sun, [(asset, RubyRed, RubyRed)], []);
+        renderer.FrameIndex = 200;
+        renderer.Draw(fixture.Gpu.Context, bench.BackBuffer, bench.DepthView, bench.AlbedoView, new(Width, Height), draws, cam, proj, Vector2.Zero, sun, cfgBack.ChildCount, cfgBack, skipTemporal: false);
+        var resumedImg = fixture.Gpu.ReadImage(bench.BackBuffer);
+
+        renderer.ResetTemporalHistory();
+        bench.DrawScene(cam, proj, Vector2.Zero, sun, [(asset, RubyRed, RubyRed)], []);
+        renderer.FrameIndex = 200;
+        renderer.Draw(fixture.Gpu.Context, bench.BackBuffer, bench.DepthView, bench.AlbedoView, new(Width, Height), draws, cam, proj, Vector2.Zero, sun, cfgBack.ChildCount, cfgBack, skipTemporal: false);
+        var freshImg = fixture.Gpu.ReadImage(bench.BackBuffer);
+
+        int diffPx = 0;
+        for (int i = 0; i < resumedImg.Rgba.Length; i += 4)
+            if (resumedImg.Rgba[i] != freshImg.Rgba[i] || resumedImg.Rgba[i + 1] != freshImg.Rgba[i + 1] || resumedImg.Rgba[i + 2] != freshImg.Rgba[i + 2])
+                diffPx++;
+        Assert.Equal(0, diffPx);
+    }
+
     private static Matrix4x4 LookAt(Vector3 eye, Vector3 target) => Matrix4x4.CreateLookAt(eye, target, Vector3.UnitY);
 
     private static Matrix4x4 ReverseZProj(int w, int h)
