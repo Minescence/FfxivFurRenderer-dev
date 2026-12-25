@@ -112,29 +112,41 @@ public sealed class PluginCoreTests
             FurTexturePaths = ["chara/common/texture/minamotohikari/fur_diff.tex"],
         };
 
+        // Legacy Msaa8 without MsaaSamples still maps to 8x; explicit SetMsaaSamples updates both.
+        Assert.Equal(8, cfg.EffectiveMsaaSamples());
+
         FurPresets.Wall10.ApplyTo(cfg);
         Assert.Equal(FurStyle.WallFur, cfg.Style);
         Assert.Equal(0.10f, cfg.WallPileScale);
+        Assert.Equal(2, cfg.EffectiveMsaaSamples());
+        Assert.False(cfg.Msaa8);
         Assert.Same(FurPresets.Wall10, FurPresets.ActivePreset(cfg));
+
+        // Changing MSAA differs from the Wall preset.
+        cfg.SetMsaaSamples(4);
+        Assert.Null(FurPresets.ActivePreset(cfg));
 
         FurPresets.Wall25.ApplyTo(cfg);
         Assert.Equal(FurStyle.WallFur, cfg.Style);
         Assert.Equal(0.25f, cfg.WallPileScale);
+        Assert.Equal(4, cfg.EffectiveMsaaSamples());
         Assert.Same(FurPresets.Wall25, FurPresets.ActivePreset(cfg));
 
         // Tweaking a parameter transitions to Custom (null).
         cfg.WallPileScale = 0.18f;
         Assert.Null(FurPresets.ActivePreset(cfg));
 
+        // Classic leaves MsaaSamples untouched.
+        cfg.SetMsaaSamples(8);
         FurPresets.Classic.ApplyTo(cfg);
         Assert.Equal(FurStyle.Classic, cfg.Style);
+        Assert.Equal(8, cfg.EffectiveMsaaSamples());
         Assert.Same(FurPresets.Classic, FurPresets.ActivePreset(cfg));
 
         // System/hardware settings and mod detection paths must never be clobbered by look presets.
         Assert.False(cfg.Enabled);
         Assert.True(cfg.OnlyInGpose);
         Assert.True(cfg.OtherPlayers);
-        Assert.True(cfg.Msaa8);
         Assert.Equal(1_500_000, cfg.StrandCap);
         Assert.False(cfg.DistanceLod);
         Assert.Equal(0, cfg.BackBufferBind);
@@ -161,8 +173,9 @@ public sealed class PluginCoreTests
         Assert.Equal("Cozy Pink", saved.Name);
         Assert.Null(FurPresets.SaveUserPreset(cfg, "   ")); // blank name rejected
 
-        // Create a second custom Classic preset.
+        // Create a second custom Classic preset with 8x MSAA.
         FurPresets.Classic.ApplyTo(cfg);
+        cfg.SetMsaaSamples(8);
         cfg.LengthScale = 1.85f;
         cfg.Exposure = 1.9f;
         Assert.NotNull(FurPresets.SaveUserPreset(cfg, "Fluffy Classic"));
@@ -179,15 +192,16 @@ public sealed class PluginCoreTests
         var visible = FurPresets.BuildEntries(cfg).Where(e => !e.Hidden).Select(e => e.Name).ToArray();
         Assert.Equal(["Cozy Pink", "Fluffy Classic"], visible);
 
-        // Apply custom Wall preset and verify system settings stay intact while look switches cleanly.
+        // Apply custom Wall preset and verify system settings stay intact while look (including saved Msaa8=false) switches cleanly.
         var cozyEntry = FurPresets.BuildEntries(cfg).Single(e => e.Name == "Cozy Pink");
         FurPresets.Apply(cfg, cozyEntry);
         Assert.Equal(FurStyle.WallFur, cfg.Style);
         Assert.Equal(0.16f, cfg.WallPileScale);
         Assert.Equal(1.15f, cfg.WidthScale);
         Assert.False(cfg.RecolorUndyed);
+        Assert.Equal(2, cfg.EffectiveMsaaSamples());
+        Assert.False(cfg.Msaa8);
         Assert.False(cfg.Enabled);
-        Assert.True(cfg.Msaa8);
         Assert.Single(cfg.FurTexturePaths);
         Assert.Equal("Cozy Pink", FurPresets.ActiveEntry(cfg)?.Name);
 

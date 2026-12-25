@@ -55,8 +55,17 @@ public sealed class Configuration : IPluginConfiguration
     public float FadeStart { get; set; } = 0.25f;
     /// <summary>Share of the last frames' fur kept in each frame, following its motion (Renderer's temporal pass); 0 = off.</summary>
     public float TemporalSmoothing { get; set; } = 0.9f;
-    /// <summary>8 samples per pixel in the fur layer instead of 4 (about 1.2 ms more at 1440p), where the GPU has it.</summary>
+    /// <summary>Legacy toggle for 8x MSAA (used when MsaaSamples is null); kept in sync with MsaaSamples for backwards compatibility.</summary>
     public bool Msaa8 { get; set; }
+    /// <summary>Fur layer anti-aliasing sample count (1 = off, 2, 4, 8). Null falls back to Msaa8 ? 8 : 4 for older saved configs.</summary>
+    public int? MsaaSamples { get; set; }
+    public int EffectiveMsaaSamples() => MsaaSamples is 1 or 2 or 4 or 8 ? MsaaSamples.Value : (Msaa8 ? 8 : 4);
+    public void SetMsaaSamples(int samples)
+    {
+        samples = samples switch { <= 1 => 1, <= 2 => 2, <= 4 => 4, _ => 8 };
+        MsaaSamples = samples;
+        Msaa8 = samples >= 8;
+    }
     public float Gravity { get; set; } = 0f;
 
     // Reference material (Fur (Principled Hair BSDF)): tip colour linear (0.641, 0.205, 0.328) multiplied by the intercept, so
@@ -164,4 +173,5 @@ public sealed class SavedPreset
     public float AgxToneMap { get; set; } = 1f;
     public bool HideBuriedStrands { get; set; } = true;
     public bool TemporalDither { get; set; }
+    public int? MsaaSamples { get; set; }
 }

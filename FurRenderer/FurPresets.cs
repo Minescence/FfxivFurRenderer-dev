@@ -6,7 +6,8 @@ namespace FurRenderer;
 /// <summary>
 /// Built-in look presets selectable in /fur and FurRenderer.Harness. Applying a preset sets look, style, and density
 /// parameters while preserving system/safety toggles (Enabled, OnlyInGpose, OtherPlayers, FurTexturePaths, StrandCap,
-/// DistanceLod, Msaa8, CullHiddenStrands, UseSceneDepth, DepthBiasMeters, BackBufferBind).
+/// DistanceLod, CullHiddenStrands, UseSceneDepth, DepthBiasMeters, BackBufferBind). Wall Fur presets also set lower MSAA
+/// (2x on 10%, 4x on 25%) since Wall Fur's non-dithered needles stay clean at lower sample counts with lower GPU cost.
 /// </summary>
 internal sealed class FurPreset
 {
@@ -36,18 +37,18 @@ internal static class FurPresets
     {
         Id = "wall-10",
         Name = "Wall Fur 10%",
-        Description = "Short velvety groomed wall pile (~2.5-3.3 cm). Razor-fine needles, rich dye crevices, and ~35% faster GPU time.",
-        ApplyTo = c => ApplyWall(c, 0.10f),
-        Matches = c => MatchesWall(c, 0.10f),
+        Description = "Short velvety groomed wall pile (~2.5-3.3 cm) at 2x MSAA. Razor-fine needles, rich dye crevices, and fast GPU time.",
+        ApplyTo = c => ApplyWall(c, 0.10f, msaaSamples: 2),
+        Matches = c => MatchesWall(c, 0.10f, msaaSamples: 2),
     };
 
     public static readonly FurPreset Wall25 = new()
     {
         Id = "wall-25",
         Name = "Wall Fur 25%",
-        Description = "Plush groomed wall pile (~6-8 cm). Full groomed locks, multi-scale swirl shading, and razor-fine needle tips.",
-        ApplyTo = c => ApplyWall(c, 0.25f),
-        Matches = c => MatchesWall(c, 0.25f),
+        Description = "Plush groomed wall pile (~6-8 cm) at 4x MSAA. Full groomed locks, multi-scale swirl shading, and razor-fine needle tips.",
+        ApplyTo = c => ApplyWall(c, 0.25f, msaaSamples: 4),
+        Matches = c => MatchesWall(c, 0.25f, msaaSamples: 4),
     };
 
     public static readonly FurPreset Classic = new()
@@ -323,6 +324,7 @@ internal static class FurPresets
         p.AgxToneMap = c.AgxToneMap;
         p.HideBuriedStrands = c.HideBuriedStrands;
         p.TemporalDither = c.TemporalDither;
+        p.MsaaSamples = c.EffectiveMsaaSamples();
     }
 
     private static void ApplySaved(Configuration c, SavedPreset p)
@@ -342,6 +344,7 @@ internal static class FurPresets
         c.HideBuriedStrands = p.HideBuriedStrands;
         c.RecolorUndyed = p.RecolorUndyed;
         c.BaseColor = p.BaseColor;
+        if (p.MsaaSamples.HasValue) c.SetMsaaSamples(p.MsaaSamples.Value);
 
         if (p.Style == FurStyle.WallFur)
         {
@@ -384,7 +387,8 @@ internal static class FurPresets
             || !Near(c.OutputGamma, p.OutputGamma)
             || c.HideBuriedStrands != p.HideBuriedStrands
             || c.RecolorUndyed != p.RecolorUndyed
-            || (p.RecolorUndyed && !Near(c.BaseColor, p.BaseColor)))
+            || (p.RecolorUndyed && !Near(c.BaseColor, p.BaseColor))
+            || (p.MsaaSamples.HasValue && c.EffectiveMsaaSamples() != p.MsaaSamples.Value))
             return false;
 
         if (p.Style == FurStyle.WallFur)
@@ -408,7 +412,7 @@ internal static class FurPresets
             && c.TemporalDither == p.TemporalDither;
     }
 
-    private static void ApplyWall(Configuration c, float pileScale)
+    private static void ApplyWall(Configuration c, float pileScale, int msaaSamples)
     {
         c.Style = FurStyle.WallFur;
         c.WallPileScale = pileScale;
@@ -424,9 +428,10 @@ internal static class FurPresets
         c.SceneSmoothing = 0f;
         c.OutputGamma = 2.2f;
         c.HideBuriedStrands = true;
+        c.SetMsaaSamples(msaaSamples);
     }
 
-    private static bool MatchesWall(Configuration c, float pileScale)
+    private static bool MatchesWall(Configuration c, float pileScale, int msaaSamples)
         => c.Style == FurStyle.WallFur
         && Near(c.WallPileScale, pileScale)
         && Near(c.Density, 1.0f)
@@ -440,7 +445,8 @@ internal static class FurPresets
         && Near(c.SceneGain, 1.5f)
         && Near(c.SceneSmoothing, 0f)
         && Near(c.OutputGamma, 2.2f)
-        && c.HideBuriedStrands;
+        && c.HideBuriedStrands
+        && c.EffectiveMsaaSamples() == msaaSamples;
 
     private static void ApplyClassic(Configuration c)
     {

@@ -25,7 +25,11 @@ struct MeshVertex
 StructuredBuffer<MeshVertex> MeshVertices : register(t5);
 StructuredBuffer<SkinData> MeshSkins : register(t6);
 Texture2D<float4> FurLayer : register(t7);            // resolved fur layer, premultiplied by coverage
+#ifdef FUR_1X
+Texture2D<float> FurDepth : register(t8);             // the fur layer's own depth (MSAA off)
+#else
 Texture2DMS<float> FurDepth : register(t8);           // the fur layer's own depth
+#endif
 struct StrandMatrix
 {
     float3 r0, r1, r2, r3;  // SkinMatrix rows without w (only mul(float4(p, 1), m).xyz is taken)
@@ -39,7 +43,11 @@ Texture2D<float2> Overlaid : register(t32);           // SurfaceLight's size, wi
 SamplerState LinearClamp : register(s0);
 Texture2D<float4> SceneColor : register(t10);         // copy of the lit frame (display-encoded) taken just before drawing
 Texture2D<float4> FurHistory : register(t30);         // PSTemporal's output last frame
+#ifdef FUR_1X
+Texture2D<float2> Motion : register(t31);             // per fur layer pixel (MSAA off)
+#else
 Texture2DMS<float2> Motion : register(t31);           // per fur layer sample: where it was on screen last frame, in pixels from now
+#endif
 Texture2D<float4> SceneAlbedo : register(t29);        // the game's GBuffer 2: rgb = square root of the diffuse colour it lit each pixel with
 // Per strand root / undercoat vertex: x = rank of its fur material among the item's | 0x10000 when y holds its UV (u | v << 16,
 // halves). Baked assets have no UVs.
@@ -81,7 +89,11 @@ RWStructuredBuffer<uint> Buckets : register(u5);            // DepthBuckets coun
 // It replaced two passes with a Hi-Z of the fur drawn so far: the same image, 5.6 ms faster at 3 m (2026-11-12).
 StructuredBuffer<uint> LastSeen : register(t35);
 RWStructuredBuffer<uint> Seen : register(u7);
+#ifdef FUR_1X
+Texture2D<uint> StrandIds : register(t34);            // SeenBase + strand + 1 of the strand that won the pixel, 0 = none
+#else
 Texture2DMS<uint> StrandIds : register(t34);                // SeenBase + strand + 1 of the strand that won a sample, 0 = none
+#endif
 
 cbuffer Frame : register(b0)
 {
@@ -494,6 +506,15 @@ void CSStrandMatrices(uint3 id : SV_DispatchThreadID, uint index : SV_GroupIndex
 [numthreads(8, 8, 1)]
 void CSSeen(uint3 id : SV_DispatchThreadID)
 {
+#ifdef FUR_1X
+    uint w, h;
+    StrandIds.GetDimensions(w, h);
+    if (any(id.xy >= uint2(w, h)))
+        return;
+    uint v = StrandIds.Load(int3(id.xy, 0));
+    if (v != 0)
+        Seen[v - 1] = 1;
+#else
     uint w, h, samples;
     StrandIds.GetDimensions(w, h, samples);
     if (any(id.xy >= uint2(w, h)))
@@ -504,6 +525,7 @@ void CSSeen(uint3 id : SV_DispatchThreadID)
         if (v != 0)
             Seen[v - 1] = 1;
     }
+#endif
 }
 
 groupshared uint scanned[DepthBuckets];
@@ -1046,12 +1068,21 @@ float4 PSTemporal(float4 pos : SV_Position) : SV_Target
         int2 q = clamp(p + int2(k % 3 - 1, k / 3 - 1), 0, int2(ViewportSize) - 1);
         float4 c = FurLayer.Load(int3(q, 0));
         sum += c; squares += c * c; lo = min(lo, c); hi = max(hi, c);
+#ifdef FUR_1X
+        float d = FurDepth.Load(int3(q, 0));
+        if (c.a > 0 && LinearDepth(d) < nearestDistance)
+        {
+            nearestDistance = LinearDepth(d);
+            motion = Motion.Load(int3(q, 0));
+        }
+#else
         float d = FurDepth.Load(q, 0);
         if (c.a > 0 && LinearDepth(d) < nearestDistance)
         {
             nearestDistance = LinearDepth(d);
             motion = Motion.Load(q, 0);
         }
+#endif
     }
     float2 at = pos.xy + motion;
     if (any(at < 0) || any(at >= ViewportSize))
@@ -1067,6 +1098,9 @@ float PSDepth(float4 pos : SV_Position) : SV_Depth
 {
     if (FurLayer.Load(int3(pos.xy, 0)).a < 0.5)
         discard;
+#ifdef FUR_1X
+    return FurDepth.Load(int3(pos.xy, 0));
+#else
     float nearest = FurDepth.Load(int2(pos.xy), 0);
     [unroll] for (uint k = 1; k < 8; k++)
     {
@@ -1075,6 +1109,7 @@ float PSDepth(float4 pos : SV_Position) : SV_Depth
             nearest = d;
     }
     return nearest;
+#endif
 }
 
 // ============================================================================

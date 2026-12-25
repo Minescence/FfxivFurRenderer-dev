@@ -70,7 +70,9 @@ internal sealed unsafe class Renderer : IDisposable
     private ID3D11VertexShader* vsComposite;
     private ID3D11PixelShader* psComposite;
     private ID3D11PixelShader* psTemporal;
+    private ID3D11PixelShader* psTemporal1x;
     private ID3D11PixelShader* psDepth;
+    private ID3D11PixelShader* psDepth1x;
     private ID3D11PixelShader* psSceneLuma;
     private ID3D11PixelShader* psSurfaceLight;
     private ID3D11PixelShader* psOverlaid;
@@ -84,6 +86,7 @@ internal sealed unsafe class Renderer : IDisposable
     // Seen-strand feedback: per fur layer sample the strand that won it (SeenBase + strand + 1, 0 = none), and per strand of all
     // drawn items whether it won any or wasn't tested (CSSeen, CSStrandMatrices), copied into each item's LastSeen for the next frame.
     private ID3D11ComputeShader* csSeen;
+    private ID3D11ComputeShader* csSeen1x;
     private ID3D11Texture2D* idTarget;
     private ID3D11RenderTargetView* idRtv;
     private ID3D11ShaderResourceView* idSrv;
@@ -115,7 +118,8 @@ internal sealed unsafe class Renderer : IDisposable
     private bool depthStateReverse;
     // Fur layer: multisampled colour (premultiplied once resolved) and depth, and its single-sample resolve.
     private uint sampleCount;
-    private uint maxSampleCount; // 8 where the GPU has it; used only with Configuration.Msaa8
+    private uint maxSampleCount; // 8 where the GPU has it
+    private bool supports2x;
     private ID3D11Texture2D* furColor;
     private ID3D11RenderTargetView* furColorRtv;
     private ID3D11Texture2D* ownDepth;
@@ -353,7 +357,9 @@ internal sealed unsafe class Renderer : IDisposable
         Vertex(code, "VSComposite", ref vsComposite);
         Pixel(code, "PSComposite", ref psComposite);
         Pixel(code, "PSTemporal", ref psTemporal);
+        if (code.ContainsKey("PSTemporal1x")) Pixel(code, "PSTemporal1x", ref psTemporal1x);
         Pixel(code, "PSDepth", ref psDepth);
+        if (code.ContainsKey("PSDepth1x")) Pixel(code, "PSDepth1x", ref psDepth1x);
         Pixel(code, "PSSceneLuma", ref psSceneLuma);
         Pixel(code, "PSSurfaceLight", ref psSurfaceLight);
         Pixel(code, "PSOverlaid", ref psOverlaid);
@@ -372,9 +378,12 @@ internal sealed unsafe class Renderer : IDisposable
         CreateUavBuffer(2 * 256, ref buckets, ref bucketsUav); // Fur.hlsl DepthBuckets
         Compute(code, "CSHiZFirst", ref csHiZFirst);
         Compute(code, "CSSeen", ref csSeen);
+        if (code.ContainsKey("CSSeen1x")) Compute(code, "CSSeen1x", ref csSeen1x);
         Compute(code, "CSHiZDown", ref csHiZDown);
-        // 4x is guaranteed for these formats at feature level 11; 8x where the GPU has it.
+        // 4x is guaranteed for these formats at feature level 11; probe 2x and 8x.
         uint colorLevels, depthLevels;
+        supports2x = device->CheckMultisampleQualityLevels(DXGI_FORMAT_R8G8B8A8_UNORM, 2, &colorLevels).SUCCEEDED && colorLevels > 0
+            && device->CheckMultisampleQualityLevels(DXGI_FORMAT_D32_FLOAT, 2, &depthLevels).SUCCEEDED && depthLevels > 0;
         sampleCount = device->CheckMultisampleQualityLevels(DXGI_FORMAT_R8G8B8A8_UNORM, 8, &colorLevels).SUCCEEDED && colorLevels > 0
             && device->CheckMultisampleQualityLevels(DXGI_FORMAT_D32_FLOAT, 8, &depthLevels).SUCCEEDED && depthLevels > 0 ? 8u : 4u;
         maxSampleCount = sampleCount;
@@ -750,8 +759,7 @@ internal sealed unsafe class Renderer : IDisposable
         if (draws.Count == 0) return;
         D3D11_TEXTURE2D_DESC bbDesc;
         backBuffer->GetDesc(&bbDesc);
-        // 4x by default: it looked the same as 8x in the user's A/B recording, for 1.2 ms less at 1440p.
-        var samples = cfg.Msaa8 ? maxSampleCount : 4u;
+        var samples = ResolveSampleCount(cfg.EffectiveMsaaSamples());
         if (samples != sampleCount) (sampleCount, ownDepthW) = (samples, 0); // remakes the fur targets
         EnsureTargets(bbDesc);
         var reverse = IsReverseZ(proj);
@@ -1084,7 +1092,7 @@ internal sealed unsafe class Renderer : IDisposable
             ctx->CSSetShaderResources(34, 1, &ids);
             var seenUav = seenNowUav;
             ctx->CSSetUnorderedAccessViews(7, 1, &seenUav, null);
-            ctx->CSSetShader(csSeen, null, 0);
+            ctx->CSSetShader(sampleCount == 1 && csSeen1x != null ? csSeen1x : csSeen, null, 0);
             ctx->Dispatch((bbDesc.Width + 7) / 8, (bbDesc.Height + 7) / 8, 1);
             ids = null;
             ctx->CSSetShaderResources(34, 1, &ids);
@@ -1106,8 +1114,11 @@ internal sealed unsafe class Renderer : IDisposable
         ctx->CopyResource((ID3D11Resource*)argsStaging[querySlot], (ID3D11Resource*)drawArgs);
         (argsItems[querySlot], argsTotal[querySlot]) = (draws.Count, strandInstances);
 
-        // Resolve the fur layer, blend it with the last frames' (PSTemporal) and that over the frame.
-        ctx->ResolveSubresource((ID3D11Resource*)furResolved, 0, (ID3D11Resource*)furColor, 0, DXGI_FORMAT_R8G8B8A8_UNORM);
+        // Resolve the fur layer (or copy when MSAA is off), blend it with the last frames' (PSTemporal) and that over the frame.
+        if (sampleCount > 1)
+            ctx->ResolveSubresource((ID3D11Resource*)furResolved, 0, (ID3D11Resource*)furColor, 0, DXGI_FORMAT_R8G8B8A8_UNORM);
+        else
+            ctx->CopyResource((ID3D11Resource*)furResolved, (ID3D11Resource*)furColor);
 #if DEV_TOOLS
         Mark(ctx, "resolve");
 #endif
@@ -1121,7 +1132,7 @@ internal sealed unsafe class Renderer : IDisposable
         ctx->OMSetBlendState(blend, blendFactor, 0xFFFFFFFF);
         ctx->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         ctx->VSSetShader(vsComposite, null, 0);
-        ctx->PSSetShader(psTemporal, null, 0);
+        ctx->PSSetShader(sampleCount == 1 && psTemporal1x != null ? psTemporal1x : psTemporal, null, 0);
         var layer = furResolvedSrv;
         ctx->PSSetShaderResources(7, 1, &layer);
         ctx->PSSetShaderResources(30, 1, &lastSrv);
@@ -1156,7 +1167,7 @@ internal sealed unsafe class Renderer : IDisposable
             ctx->VSSetShaderResources(3, 1, &none);
             ctx->OMSetRenderTargets(0, null, sceneDepthDsv);
             ctx->OMSetDepthStencilState(depthWriteState, 0);
-            ctx->PSSetShader(psDepth, null, 0);
+            ctx->PSSetShader(sampleCount == 1 && psDepth1x != null ? psDepth1x : psDepth, null, 0);
             var furDepth = ownDepthSrv;
             ctx->PSSetShaderResources(8, 1, &furDepth);
             ctx->Draw(3, 0);
@@ -1288,6 +1299,14 @@ internal sealed unsafe class Renderer : IDisposable
         Release(ref overlaidSrv); Release(ref overlaidRtv); Release(ref overlaid);
     }
 
+    private uint ResolveSampleCount(int requested)
+    {
+        if (requested <= 1) return csSeen1x != null && psTemporal1x != null && psDepth1x != null ? 1u : 4u;
+        if (requested <= 2 && supports2x) return 2u;
+        if (requested <= 4) return 4u;
+        return maxSampleCount;
+    }
+
     private void EnsureTargets(D3D11_TEXTURE2D_DESC bbDesc)
     {
         if (ownDepth != null && ownDepthW == bbDesc.Width && ownDepthH == bbDesc.Height) return;
@@ -1308,9 +1327,18 @@ internal sealed unsafe class Renderer : IDisposable
             BindFlags = (uint)(D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE),
         };
         fixed (ID3D11Texture2D** out_ = &ownDepth) Check(device->CreateTexture2D(&desc, null, out_), "CreateTexture2D(depth)");
-        var ownDsvDesc = new D3D11_DEPTH_STENCIL_VIEW_DESC { Format = DXGI_FORMAT_D32_FLOAT, ViewDimension = D3D11_DSV_DIMENSION.D3D11_DSV_DIMENSION_TEXTURE2DMS };
+        var ownDsvDesc = new D3D11_DEPTH_STENCIL_VIEW_DESC
+        {
+            Format = DXGI_FORMAT_D32_FLOAT,
+            ViewDimension = sampleCount > 1 ? D3D11_DSV_DIMENSION.D3D11_DSV_DIMENSION_TEXTURE2DMS : D3D11_DSV_DIMENSION.D3D11_DSV_DIMENSION_TEXTURE2D,
+        };
         fixed (ID3D11DepthStencilView** out_ = &ownDepthDsv) Check(device->CreateDepthStencilView((ID3D11Resource*)ownDepth, &ownDsvDesc, out_), "CreateDepthStencilView");
-        var ownSrvDesc = new D3D11_SHADER_RESOURCE_VIEW_DESC { Format = DXGI_FORMAT_R32_FLOAT, ViewDimension = D3D_SRV_DIMENSION.D3D_SRV_DIMENSION_TEXTURE2DMS };
+        var ownSrvDesc = new D3D11_SHADER_RESOURCE_VIEW_DESC
+        {
+            Format = DXGI_FORMAT_R32_FLOAT,
+            ViewDimension = sampleCount > 1 ? D3D_SRV_DIMENSION.D3D_SRV_DIMENSION_TEXTURE2DMS : D3D_SRV_DIMENSION.D3D_SRV_DIMENSION_TEXTURE2D,
+        };
+        if (sampleCount == 1) ownSrvDesc.Texture2D.MipLevels = 1;
         fixed (ID3D11ShaderResourceView** out_ = &ownDepthSrv) Check(device->CreateShaderResourceView((ID3D11Resource*)ownDepth, &ownSrvDesc, out_), "CreateShaderResourceView(depth)");
         desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
         desc.BindFlags = (uint)D3D11_BIND_RENDER_TARGET;
@@ -1469,6 +1497,12 @@ internal sealed unsafe class Renderer : IDisposable
         foreach (var e in OptionalEntries)
             if (text.Contains(e, StringComparison.Ordinal))
                 compiled[e] = Compile(source, path, e, e[..2].ToLowerInvariant() + "_5_0");
+        if (text.Contains("FUR_1X", StringComparison.Ordinal))
+        {
+            compiled["CSSeen1x"] = Compile(source, path, "CSSeen", "cs_5_0", singleSample: true);
+            compiled["PSTemporal1x"] = Compile(source, path, "PSTemporal", "ps_5_0", singleSample: true);
+            compiled["PSDepth1x"] = Compile(source, path, "PSDepth", "ps_5_0", singleSample: true);
+        }
         return compiled;
     }
 
@@ -1490,7 +1524,7 @@ internal sealed unsafe class Renderer : IDisposable
             Check(device->CreateComputeShader(b, (nuint)code[entry].Length, null, out_), $"CreateComputeShader({entry})");
     }
 
-    internal static byte[] Compile(byte[] source, string path, string entry, string target) // internal: SceneLitTests adds an entry point
+    internal static byte[] Compile(byte[] source, string path, string entry, string target, bool singleSample = false) // internal: SceneLitTests adds an entry point
     {
         ID3DBlob* code = null;
         ID3DBlob* errors = null;
@@ -1502,8 +1536,27 @@ internal sealed unsafe class Renderer : IDisposable
         fixed (byte* name = nameBytes)
         fixed (byte* e = entryBytes)
         fixed (byte* t = targetBytes)
-            hr = DirectX.D3DCompile(src, (nuint)source.Length, (sbyte*)name, null, null, (sbyte*)e, (sbyte*)t,
-                D3DCOMPILE.D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &errors);
+        {
+            if (singleSample)
+            {
+                var macroName = "FUR_1X\0"u8;
+                var macroDef = "1\0"u8;
+                fixed (byte* mn = macroName)
+                fixed (byte* md = macroDef)
+                {
+                    var macros = stackalloc D3D_SHADER_MACRO[2];
+                    macros[0] = new D3D_SHADER_MACRO { Name = (sbyte*)mn, Definition = (sbyte*)md };
+                    macros[1] = default;
+                    hr = DirectX.D3DCompile(src, (nuint)source.Length, (sbyte*)name, macros, null, (sbyte*)e, (sbyte*)t,
+                        D3DCOMPILE.D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &errors);
+                }
+            }
+            else
+            {
+                hr = DirectX.D3DCompile(src, (nuint)source.Length, (sbyte*)name, null, null, (sbyte*)e, (sbyte*)t,
+                    D3DCOMPILE.D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &errors);
+            }
+        }
         string message = "";
         if (errors != null)
         {
@@ -1545,10 +1598,10 @@ internal sealed unsafe class Renderer : IDisposable
     {
         Release(ref vs); Release(ref ps); Release(ref constants);
         Release(ref vsUnder); Release(ref psUnder);
-        Release(ref vsWall); Release(ref psWall); Release(ref vsUnderWall); Release(ref psUnderWall); Release(ref vsComposite); Release(ref psComposite); Release(ref psTemporal); Release(ref psDepth);
+        Release(ref vsWall); Release(ref psWall); Release(ref vsUnderWall); Release(ref psUnderWall); Release(ref vsComposite); Release(ref psComposite); Release(ref psTemporal); Release(ref psTemporal1x); Release(ref psDepth); Release(ref psDepth1x);
         Release(ref psSceneLuma); Release(ref psSurfaceLight); Release(ref psOverlaid); Release(ref linearClamp); Release(ref linearWrap); Release(ref csStrandMatrices);
         Release(ref csHiZFirst); Release(ref csHiZDown);
-        Release(ref csSeen); Release(ref idSrv); Release(ref idRtv); Release(ref idTarget); Release(ref seenNowUav); Release(ref seenNow);
+        Release(ref csSeen); Release(ref csSeen1x); Release(ref idSrv); Release(ref idRtv); Release(ref idTarget); Release(ref seenNowUav); Release(ref seenNow);
         Release(ref csBucketOffsets); Release(ref csScatter); Release(ref bucketsUav); Release(ref buckets);
         ReleaseHiZ();
         ReleaseDrawArgs();

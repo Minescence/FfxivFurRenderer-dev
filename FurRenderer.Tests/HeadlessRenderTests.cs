@@ -137,6 +137,19 @@ public sealed unsafe class HeadlessRenderTests(GpuFixture fixture, ITestOutputHe
         var closeCam = LookAt(new(0, 1.0f, 0.35f), new(0, 1.0f, 0));
         var closeImg = DrawWith(wall25Cfg, closeCam);
         Assert.NotNull(closeImg);
+
+        // Verify MSAA Off (1x) and 2x execute cleanly (1x Texture2D views, CopyResource, CSSeen1x/PSTemporal1x/PSDepth1x) and preserve colour/coverage.
+        foreach (var samples in new[] { 1, 2 })
+        {
+            var msaaCfg = new Configuration(); FurPresets.Wall10.ApplyTo(msaaCfg);
+            msaaCfg.TemporalSmoothing = 0.5f; // exercise PSTemporal1x + CSSeen1x + PSDepth1x across frames
+            msaaCfg.SetMsaaSamples(samples);
+            _ = DrawWith(msaaCfg);
+            var img = DrawWith(msaaCfg);
+            var cmp = Image.Compare(img, wall10Img, sceneOnly, 0);
+            output.WriteLine($"Wall 10% MSAA {samples}x vs 4x: {cmp}");
+            Assert.True(cmp.Fur > 12_000, $"Expected Wall 10% at {samples}x MSAA to cover >12k pixels, got {cmp.Fur}");
+        }
     }
 
     [Fact]

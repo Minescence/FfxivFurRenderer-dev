@@ -844,6 +844,8 @@ public sealed unsafe class Plugin : IDalamudPlugin
     private string renameBuffer = "";
     private bool openRenamePopup;
     private static readonly string[] StyleNames = ["Classic", "Wall Fur"];
+    private static readonly string[] MsaaNames = ["Off (1x)", "2x MSAA", "4x MSAA", "8x MSAA"];
+    private static readonly int[] MsaaValues = [1, 2, 4, 8];
 
     private void DrawWindow()
     {
@@ -1068,8 +1070,11 @@ public sealed unsafe class Plugin : IDalamudPlugin
                 ImGui.BeginDisabled();
                 ImGui.TextUnformatted($"Up close: {BaseStrandsPerCm2 * config.Density * config.ChildCount:F0} strands per cm².");
                 ImGui.EndDisabled();
-                changed |= Check("8x anti-aliasing", () => config.Msaa8, v => config.Msaa8 = v, d.Msaa8,
-                    "Smoother strand edges and fine tips. Costs about 1.2 ms per frame more at 1440p.");
+                changed |= Combo("Anti-aliasing",
+                    () => Array.IndexOf(MsaaValues, config.EffectiveMsaaSamples()) is >= 0 and var idx ? idx : 2,
+                    v => config.SetMsaaSamples(MsaaValues[Math.Clamp(v, 0, MsaaValues.Length - 1)]),
+                    2, MsaaNames,
+                    "Multisampling in the fur layer. Higher smooths fine strand tips and Classic stochastic transparency at higher GPU/VRAM cost. Off (1x) or 2x/4x is much faster in Wall Fur mode.");
                 changed |= Slider("Temporal smoothing", () => config.TemporalSmoothing, v => config.TemporalSmoothing = v, d.TemporalSmoothing, 0f, 0.9f,
                     "Blends each frame with the previous ones so thin strands and tips don't flicker. Higher: calmer but softer, can smear in fast motion. Lower: sharper but more shimmer. 0 = off.", 0, "%", 100f);
 
