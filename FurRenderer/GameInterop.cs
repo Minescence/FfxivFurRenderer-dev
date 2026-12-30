@@ -157,7 +157,8 @@ internal sealed unsafe class GameInterop : IDisposable
     }
 
     /// <summary>
-    /// Scene depth as a shader resource view (not AddRef'd; valid for this frame) and its texture size.
+    /// Scene depth as a shader resource view (not AddRef'd; valid for this frame) and the size the game renders at: with
+    /// dynamic resolution or an upscaler that is only the top left part of the texture.
     /// Readable as a float in .r: over a typeless resource, a typed SRV is created here and cached by resource pointer.
     /// </summary>
     public bool TryGetSceneDepth(out ID3D11ShaderResourceView* depth, out uint width, out uint height)
@@ -197,8 +198,8 @@ internal sealed unsafe class GameInterop : IDisposable
             return false;
         }
 
-        width = desc.Width;
-        height = desc.Height;
+        width = tex->ActualWidth > 0 ? Math.Min((uint)tex->ActualWidth, desc.Width) : desc.Width;
+        height = tex->ActualHeight > 0 ? Math.Min((uint)tex->ActualHeight, desc.Height) : desc.Height;
 
         // The game's own SRV, if it already views the depth plane as a float.
         if (tex->D3D11ShaderResourceView != null)
@@ -468,10 +469,11 @@ internal sealed unsafe class GameInterop : IDisposable
     }
 
     /// <summary>
-    /// Models using Hikari's fur textures, in the coat's slots or in all the others. The texture paths stay game
-    /// paths under Penumbra; the model's file name is the mod's file on disk.
+    /// Models using configured fur textures (or all worn wearable materials when <paramref name="allWorn"/> is true),
+    /// in the coat's slots or in all the others. The texture paths stay game paths under Penumbra; the model's file
+    /// name is the mod's file on disk.
     /// </summary>
-    public List<FurModel> FindFurModels(nint characterBase, bool coatSlots = false)
+    public List<FurModel> FindFurModels(nint characterBase, bool coatSlots = false, bool allWorn = false)
     {
         var models = new List<FurModel>();
         var character = AsCharacter(characterBase);
@@ -485,13 +487,16 @@ internal sealed unsafe class GameInterop : IDisposable
             if (model == null || model->ModelResourceHandle == null || model->Materials == null || (human != null && IsCoatSlot(human, slot)) != coatSlots)
                 continue;
 
+            var allowAll = allWorn && human != null && IsWornSlot(slot);
             var fur = 0u;
             for (var m = 0; m < Math.Min(model->MaterialCount, 32); m++)
             {
                 var material = model->Materials[m];
-                if (material == null || material->MaterialResourceHandle == null || !UsesFurTexture(material->MaterialResourceHandle))
+                if (material == null || material->MaterialResourceHandle == null)
                     continue;
-                fur |= 1u << m;
+                if (UsesFurTexture(material->MaterialResourceHandle)
+                    || (allowAll && IsWearableMaterial(material->MaterialResourceHandle)))
+                    fur |= 1u << m;
             }
 
             if (fur == 0)
@@ -501,6 +506,54 @@ internal sealed unsafe class GameInterop : IDisposable
         }
 
         return models;
+    }
+
+    /// <summary>
+    /// True for Human worn equipment, accessory, and facewear slots (Head..LFinger 0..9, Glasses 16..17); excludes
+    /// Hair (10), Face (11), Tail/Viera Ears (12), and Body/Smallclothes (13..15) as resolved by Human::ResolveMdlPath.
+    /// </summary>
+    internal static bool IsWornSlot(int slot) => slot is (>= 0 and <= 9) or 16 or 17;
+
+    /// <summary>
+    /// True when a worn-slot shader package represents clothing/gear/accessories rather than body skin, eyes, tattoos,
+    /// or invisible AO occlusion cards. Matches case-insensitively on the basename of the shader package path.
+    /// </summary>
+    internal static bool IsWearableShpk(ReadOnlySpan<byte> shpkName)
+    {
+        if (shpkName.IsEmpty)
+            return true;
+        var sep = Math.Max(shpkName.LastIndexOf((byte)'/'), shpkName.LastIndexOf((byte)'\\'));
+        if (sep >= 0)
+            shpkName = shpkName[(sep + 1)..];
+        return !EqualsAsciiIgnoreCase(shpkName, "skin.shpk"u8)
+            && !EqualsAsciiIgnoreCase(shpkName, "iris.shpk"u8)
+            && !EqualsAsciiIgnoreCase(shpkName, "characterocclusion.shpk"u8)
+            && !EqualsAsciiIgnoreCase(shpkName, "charactertattoo.shpk"u8);
+    }
+
+    private static bool IsWearableMaterial(FFXIVClientStructs.FFXIV.Client.System.Resource.Handle.MaterialResourceHandle* material)
+    {
+        if (material->ShaderPackageResourceHandle != null)
+            return IsWearableShpk(material->ShaderPackageResourceHandle->FileName.AsSpan());
+        if (material->Strings != null)
+            return IsWearableShpk(material->ShpkName.AsSpan());
+        return true;
+    }
+
+    private static bool EqualsAsciiIgnoreCase(ReadOnlySpan<byte> a, ReadOnlySpan<byte> b)
+    {
+        if (a.Length != b.Length)
+            return false;
+        for (var i = 0; i < a.Length; i++)
+        {
+            var ca = a[i];
+            var cb = b[i];
+            if (ca == cb) continue;
+            if ((uint)(ca - 'A') <= ('Z' - 'A')) ca = (byte)(ca + 32);
+            if ((uint)(cb - 'A') <= ('Z' - 'A')) cb = (byte)(cb + 32);
+            if (ca != cb) return false;
+        }
+        return true;
     }
 
     private bool UsesFurTexture(FFXIVClientStructs.FFXIV.Client.System.Resource.Handle.MaterialResourceHandle* material)

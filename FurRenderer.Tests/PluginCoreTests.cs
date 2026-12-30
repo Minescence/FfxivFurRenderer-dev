@@ -250,6 +250,34 @@ public sealed class PluginCoreTests
     }
 
     [Fact]
+    public void Worn_slot_and_shader_filters_include_equipment_and_exclude_body_and_occlusion()
+    {
+        // Equipment (0..4), accessories (5..9), and facewear/glasses (16..17) are worn slots.
+        foreach (var slot in new[] { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 17 })
+            Assert.True(GameInterop.IsWornSlot(slot), $"Expected slot {slot} to be worn");
+
+        // Hair (10), Face (11), Tail/Viera Ears (12), Body/Smallclothes (13..15), and out-of-range slots are excluded.
+        foreach (var slot in new[] { -1, 10, 11, 12, 13, 14, 15, 18 })
+            Assert.False(GameInterop.IsWornSlot(slot), $"Expected slot {slot} to be excluded");
+
+        // Wearable gear shaders pass; body skin, eyes, tattoos, and invisible AO occlusion cards are excluded.
+        Assert.True(GameInterop.IsWearableShpk("character.shpk"u8));
+        Assert.True(GameInterop.IsWearableShpk("characterlegacy.shpk"u8));
+        Assert.True(GameInterop.IsWearableShpk("characterstockings.shpk"u8));
+        Assert.True(GameInterop.IsWearableShpk("characterglass.shpk"u8));
+        Assert.True(GameInterop.IsWearableShpk("shader/sm5/shpk/character.shpk"u8));
+        Assert.True(GameInterop.IsWearableShpk("hair.shpk"u8));
+        Assert.True(GameInterop.IsWearableShpk(ReadOnlySpan<byte>.Empty));
+
+        Assert.False(GameInterop.IsWearableShpk("skin.shpk"u8));
+        Assert.False(GameInterop.IsWearableShpk("SKIN.SHPK"u8));
+        Assert.False(GameInterop.IsWearableShpk("shader/sm5/shpk/skin.shpk"u8));
+        Assert.False(GameInterop.IsWearableShpk("iris.shpk"u8));
+        Assert.False(GameInterop.IsWearableShpk("characterocclusion.shpk"u8));
+        Assert.False(GameInterop.IsWearableShpk("charactertattoo.shpk"u8));
+    }
+
+    [Fact]
     public void FurAsset_rejects_bad_magic_and_unsupported_version()
     {
         var tmp = Path.GetTempFileName();

@@ -116,7 +116,8 @@ internal sealed unsafe class Gpu : IDisposable
         texture->GetDesc(&desc);
         var bgra = desc.Format is DXGI_FORMAT_B8G8R8A8_UNORM or DXGI_FORMAT_B8G8R8A8_UNORM_SRGB or DXGI_FORMAT_B8G8R8A8_TYPELESS;
         var rgb10 = desc.Format is DXGI_FORMAT_R10G10B10A2_UNORM or DXGI_FORMAT_R10G10B10A2_TYPELESS;
-        if (!bgra && !rgb10 && desc.Format is not (DXGI_FORMAT_R8G8B8A8_UNORM or DXGI_FORMAT_R8G8B8A8_UNORM_SRGB or DXGI_FORMAT_R8G8B8A8_TYPELESS))
+        var half = desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT; // HDR scene captures: shown clipped at 1
+        if (!bgra && !rgb10 && !half && desc.Format is not (DXGI_FORMAT_R8G8B8A8_UNORM or DXGI_FORMAT_R8G8B8A8_UNORM_SRGB or DXGI_FORMAT_R8G8B8A8_TYPELESS))
             throw new NotSupportedException($"reading back {desc.Format}");
         var width = (int)desc.Width;
         var rgba = new byte[width * desc.Height * 4];
@@ -125,6 +126,12 @@ internal sealed unsafe class Gpu : IDisposable
             var to = rgba.AsSpan((int)y * width * 4, width * 4);
             for (var x = 0; x < width; x++)
             {
+                if (half)
+                {
+                    for (var c = 0; c < 4; c++)
+                        to[x * 4 + c] = (byte)(Math.Clamp((float)BitConverter.ToHalf(row.Slice(x * 8 + c * 2, 2)), 0f, 1f) * 255 + 0.5f);
+                    continue;
+                }
                 var p = row.Slice(x * 4, 4);
                 if (rgb10)
                 {

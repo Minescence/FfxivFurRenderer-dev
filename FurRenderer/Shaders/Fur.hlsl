@@ -100,7 +100,7 @@ cbuffer Frame : register(b0)
     row_major float4x4 ViewProj;
     row_major float4x4 Proj;
     float3 CameraPos;      float MinPixelWidth;     // ribbons never get thinner than this many pixels
-    float2 ViewportSize;   float2 DepthUvScale;    // SV_Position.xy * DepthUvScale -> scene depth texel
+    float2 ViewportSize;   float2 DepthUvScale;    // ViewportSize: the part of the target the frame is in; SV_Position.xy * DepthUvScale -> scene depth texel
     float3 LightDir;       float LightIntensity;   // LightDir points from surface towards light
     float3 BaseColor;      float RootDarken;       // fur colour of undyed items; colour at root = colour * RootDarken
     float3 AmbientColor;   float Opacity;
@@ -912,7 +912,8 @@ float MeshDepthAt(float4 pos, float2 size, int2 p)
 }
 
 // Into SurfaceLight, with VSUnder: what the game lit where its surface is the one this mesh draws (not what is in front of it).
-// SurfaceLight is smaller than the back buffer (2048x1024 at 2560x1440 and 3440x1440), so a texel spans 1-2 pixels a side: every
+// SurfaceLight is smaller than the back buffer (2048x1024 at 2560x1440 and 3440x1440), so a texel spans 1-2 pixels a side (less when
+// the game renders at a lower resolution than the buffer's): every
 // pixel under it counts, by the share of it the texel covers. One pixel per texel left 20% of the columns unread at 2560, 40% at
 // 3440 and 47% at 1920, and 29% of the rows at 1440.
 float4 PSSurfaceLight(UnderOut i) : SV_Target
@@ -1047,9 +1048,11 @@ float4 HistoryAt(float2 at)
     float2 w2 = f * (0.5 + f * (2.0 - 1.5 * f)), w3 = f * f * (-0.5 + 0.5 * f);
     float2 w12 = w1 + w2;
     float2 x[3] = { texel1 - 1, texel1 + w2 / w12, texel1 + 2 }, w[3] = { w0, w12, w3 };
+    float2 size; // the texture's: the frame can be in a part of it
+    FurHistory.GetDimensions(size.x, size.y);
     float4 sum = 0;
     [unroll] for (int k = 0; k < 9; k++)
-        sum += FurHistory.SampleLevel(LinearClamp, float2(x[k % 3].x, x[k / 3].y) / ViewportSize, 0) * w[k % 3].x * w[k / 3].y;
+        sum += FurHistory.SampleLevel(LinearClamp, float2(x[k % 3].x, x[k / 3].y) / size, 0) * w[k % 3].x * w[k / 3].y;
     return sum;
 }
 

@@ -307,7 +307,8 @@ public sealed unsafe class Plugin : IDalamudPlugin
             log.Error(ex, "Debug channel failed");
         }
 #endif
-        Diag("status", System.Text.RegularExpressions.Regex.Replace(status, @"^drawing [\d.,]+", "drawing"));
+        // Without the numbers that change all the time: strands drawn, and the render size with dynamic resolution.
+        Diag("status", System.Text.RegularExpressions.Regex.Replace(status, @"(?<=^drawing) [\d.,]+|(?<=; depth) \d+x\d+$", ""));
         if (windowOpen) DrawWindow();
     }
 
@@ -587,6 +588,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
     {
         var race = interop.GetRaceSexId(character);
         var slot = interop.GetCoatSlot(character);
+        var includeAllWorn = owner == "" && furAllWorn;
         // Without Hikari's textures the coat's model ids are the unmodded item, as on players no sync plugin applies the mod to.
         if (slot != CoatSlot.None && interop.FindFurModels(character, coatSlots: true) is [var worn, ..])
         {
@@ -603,14 +605,18 @@ public sealed unsafe class Plugin : IDalamudPlugin
                 // Baked strands are all coloured by the worn coat's first fur material.
                 AddDraw(snap, character, coat, worn.Slot, worn.FurMaterials);
             }
-            else AddFurModels(snap, character, objectIndex, race, owner, coatSlots: true);
+            else AddFurModels(snap, character, objectIndex, race, owner, coatSlots: true, includeAllWorn: includeAllWorn);
         }
-        AddFurModels(snap, character, objectIndex, race, owner);
+        else if (includeAllWorn && slot != CoatSlot.None)
+        {
+            AddFurModels(snap, character, objectIndex, race, owner, coatSlots: true, includeAllWorn: true);
+        }
+        AddFurModels(snap, character, objectIndex, race, owner, coatSlots: false, includeAllWorn: includeAllWorn);
     }
 
-    private void AddFurModels(FrameSnapshot snap, nint character, int objectIndex, ushort race, string owner = "", bool coatSlots = false)
+    private void AddFurModels(FrameSnapshot snap, nint character, int objectIndex, ushort race, string owner = "", bool coatSlots = false, bool includeAllWorn = false)
     {
-        foreach (var fur in interop.FindFurModels(character, coatSlots))
+        foreach (var fur in interop.FindFurModels(character, coatSlots, includeAllWorn))
         {
             // Props by actor: two with the same minion have their own bones and colour tables.
             var key = $"{fur.Path}|{fur.FurMaterials:X}|{fur.EnabledAttributes:X}@{(race != 0 ? race : character):X}{owner}";
@@ -894,9 +900,9 @@ public sealed unsafe class Plugin : IDalamudPlugin
         }
         try
         {
-            ID3D11ShaderResourceView* depth = null;
-            uint dw = 0, dh = 0;
-            if (config.UseSceneDepth) interop.TryGetSceneDepth(out depth, out dw, out dh);
+            // Its size also when depth isn't used: the HDR scene buffer is rendered at it.
+            interop.TryGetSceneDepth(out var depth, out var dw, out var dh);
+            if (!config.UseSceneDepth) depth = null;
             Diag("depth", config.UseSceneDepth ? interop.DepthInfo : "disabled in settings");
             var albedo = depth != null ? interop.GetSceneAlbedo() : null; // read at the depth's pixels: without depth, texel (0, 0) for every pixel
             Diag("albedo", albedo != null ? "GBuffer 2" : depth == null ? "not used without scene depth" : "no GBuffer 2: scene light also taken from surfaces over the items");
@@ -968,6 +974,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
             .ToArray());
     }
 
+    private bool furAllWorn; // session-only toggle: temporarily turns all worn gear/accessories into fur without modifying FurTexturePaths
     private string newPath = "";
     private string popupPresetName = "";
     private string popupPresetNote = "";
@@ -1423,11 +1430,30 @@ public sealed unsafe class Plugin : IDalamudPlugin
 
             if (ImGui.BeginTabItem("Detection"))
             {
-                ImGui.TextWrapped("Items using any texture or material path listed below automatically grow fur.");
-                if (config.FurTexturePaths.Count == 0)
+                Section("Temporary outfit override");
+                var wasAllWorn = furAllWorn;
+                if (wasAllWorn) ImGui.PushStyleColor(ImGuiCol.Button, style.Colors[(int)ImGuiCol.ButtonActive]);
+                var transformLabel = wasAllWorn ? "Transform everything you wear into fur: ON##furAllWorn" : "Transform everything you wear into fur##furAllWorn";
+                if (ImGui.Button(transformLabel, new Vector2(-1f, 0f)))
+                    furAllWorn = !furAllWorn;
+                if (wasAllWorn) ImGui.PopStyleColor();
+                if (ImGui.IsItemHovered())
+                    Tooltip("Temporarily grows fur on all clothing, armor, accessories, and facewear you are wearing (skips skin, face, hair, and tail). Nothing is saved to your path list — click again to turn off.");
+                ImGui.BeginDisabled();
+                ImGui.TextWrapped(furAllWorn
+                    ? "Active temporarily for your current outfit — click the button again to turn off. Does not add anything to your saved paths below."
+                    : "Temporarily turns everything you are wearing into fur while toggled on, without permanently adding paths.");
+                ImGui.EndDisabled();
+
+                Section("Saved texture & material paths");
+                ImGui.TextWrapped("Items using any game texture (.tex) or material (.mtrl) path listed below automatically grow fur.");
+                ImGui.BeginDisabled();
+                ImGui.TextWrapped("Tip: To easily grab texture or material paths for items you want to transform, open Penumbra -> On-Screen, select your character, expand the item, and click a texture or material game path to copy it, then paste it below.");
+                ImGui.EndDisabled();
+                if (config.FurTexturePaths.Count == 0 && !furAllWorn)
                 {
                     ImGui.Spacing();
-                    ImGui.TextWrapped("No paths configured yet — add a mod's fur texture or material path below.");
+                    ImGui.TextWrapped("No paths configured yet — paste a texture or material path below, or use the temporary button above.");
                 }
                 ImGui.Spacing();
                 for (int i = 0; i < config.FurTexturePaths.Count; i++)
@@ -1444,14 +1470,19 @@ public sealed unsafe class Plugin : IDalamudPlugin
                         i--;
                     }
                 }
-                ImGui.InputText("##New Path", ref newPath);
+                var addEnter = ImGui.InputTextWithHint("##New Path", "Paste game path (e.g. chara/...)", ref newPath, 512, ImGuiInputTextFlags.EnterReturnsTrue);
                 ImGui.SameLine();
-                if (ImGui.Button("Add Path") && !string.IsNullOrWhiteSpace(newPath) && !config.FurTexturePaths.Contains(newPath.Trim()))
+                var addClicked = ImGui.Button("Add Path");
+                if ((addClicked || addEnter) && !string.IsNullOrWhiteSpace(newPath))
                 {
-                    config.FurTexturePaths.Add(newPath.Trim());
+                    var trimmed = newPath.Trim();
+                    if (!config.FurTexturePaths.Contains(trimmed))
+                    {
+                        config.FurTexturePaths.Add(trimmed);
+                        pathsChanged = true;
+                        changed = true;
+                    }
                     newPath = "";
-                    pathsChanged = true;
-                    changed = true;
                 }
                 ImGui.EndTabItem();
             }
@@ -1487,7 +1518,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
                 if (ImGui.Button("Log one frame")) traceRequested = true;
                 ImGui.SameLine();
 #endif
-                if (ImGui.Button("Reset all settings")) { CopyDefaults(); changed = true; }
+                if (ImGui.Button("Reset all settings")) { CopyDefaults(); furAllWorn = false; changed = true; }
 
                 ImGui.Spacing();
                 if (ImGui.Button("Export all settings"))

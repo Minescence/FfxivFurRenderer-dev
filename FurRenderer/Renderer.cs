@@ -98,7 +98,7 @@ internal sealed unsafe class Renderer : IDisposable
     private ID3D11ShaderResourceView* hiZSrv;
     private ID3D11ShaderResourceView*[] hiZLevelSrvs = [];
     private ID3D11UnorderedAccessView*[] hiZLevelUavs = [];
-    private uint hiZDepthW, hiZDepthH, hiZW, hiZH;
+    private uint hiZW, hiZH;
     // DrawInstancedIndirect arguments, 16 bytes per item, and copies the CPU reads a few frames late for the visible count.
     private ID3D11Buffer* drawArgs;
     private ID3D11UnorderedAccessView* drawArgsUav;
@@ -142,6 +142,7 @@ internal sealed unsafe class Renderer : IDisposable
     private Vector3 keyLight; // LightDir as eased towards GameInterop.KeyLightDirection; keyLightTime 0 = not yet
     private long keyLightTime;
     private Matrix4x4 lastViewProj;
+    private (uint, uint) lastSize; // the rendered size then
     // Per fur layer sample, where it was on screen last frame (PSTemporal follows it there).
     private ID3D11Texture2D* motion;
     private ID3D11RenderTargetView* motionRtv;
@@ -519,12 +520,12 @@ internal sealed unsafe class Renderer : IDisposable
     {
         uint dw = (uint)depthSize.X, dh = (uint)depthSize.Y;
         if (dw == 0 || dh == 0) return false;
-        if (hiZ == null || hiZDepthW != dw || hiZDepthH != dh)
+        // A power of two, so every mip halves exactly and each depth texel p lands in texel p >> (L + 1) of mip L.
+        uint w = BitOperations.RoundUpToPowerOf2((dw + 1) / 2), h = BitOperations.RoundUpToPowerOf2((dh + 1) / 2);
+        if (hiZ == null || hiZW != w || hiZH != h)
         {
             ReleaseHiZ();
-            // A power of two, so every mip halves exactly and each depth texel p lands in texel p >> (L + 1) of mip L.
-            hiZW = BitOperations.RoundUpToPowerOf2((dw + 1) / 2);
-            hiZH = BitOperations.RoundUpToPowerOf2((dh + 1) / 2);
+            (hiZW, hiZH) = (w, h);
             var levels = BitOperations.Log2(Math.Max(hiZW, hiZH)) + 1;
             var desc = new D3D11_TEXTURE2D_DESC
             {
@@ -548,7 +549,6 @@ internal sealed unsafe class Renderer : IDisposable
                 if (created) fixed (ID3D11UnorderedAccessView** out_ = &hiZLevelUavs[l]) created = device->CreateUnorderedAccessView((ID3D11Resource*)hiZ, &uavDesc, out_).SUCCEEDED;
             }
             if (!created) { ReleaseHiZ(); return false; }
-            (hiZDepthW, hiZDepthH) = (dw, dh);
         }
         ctx->CSSetShader(csHiZFirst, null, 0);
         ctx->CSSetShaderResources(3, 1, &sceneDepth);
@@ -578,7 +578,6 @@ internal sealed unsafe class Renderer : IDisposable
         hiZLevelSrvs = [];
         hiZLevelUavs = [];
         Release(ref hiZSrv); Release(ref hiZ);
-        hiZDepthW = hiZDepthH = 0;
     }
 
     /// <summary>The GPU side of one fur asset. Render thread only.</summary>
@@ -760,6 +759,8 @@ internal sealed unsafe class Renderer : IDisposable
     internal uint FrameIndex { get => frameIndex; set => frameIndex = value; }
 
     /// <summary>Draws each item's <see cref="FurDraw.Density"/> of its strands.</summary>
+    /// <param name="depthSize">The part of the scene depth and GBuffer 2 the game rendered, from the top left: smaller than their textures
+    /// with dynamic resolution or an upscaler. An HDR target is rendered at the same size, an LDR one always in full.</param>
     /// <param name="sceneAlbedo">GBuffer 2, see <see cref="GameInterop.GetSceneAlbedo"/>; without it SceneLit can't tell other surfaces from the item.</param>
     /// <param name="gameLight">The game's sun or moon (<see cref="GameInterop.KeyLightDirection"/>), null for the configured direction. A
     /// parameter so the renderer reads no game memory and can replay captured frames offline (FurRenderer.Tests ReplayTests).</param>
@@ -772,6 +773,10 @@ internal sealed unsafe class Renderer : IDisposable
         D3D11_TEXTURE2D_DESC bbDesc;
         backBuffer->GetDesc(&bbDesc);
         var isHdrTarget = bbDesc.Format is DXGI_FORMAT_R16G16B16A16_FLOAT or DXGI_FORMAT_R11G11B10_FLOAT;
+        var (width, height) = isHdrTarget && depthSize.X > 0 && depthSize.Y > 0
+            ? (Math.Min((uint)depthSize.X, bbDesc.Width), Math.Min((uint)depthSize.Y, bbDesc.Height))
+            : (bbDesc.Width, bbDesc.Height);
+        if (lastSize != (width, height)) (lastSize, historyTime) = ((width, height), 0); // the last frame's pixels are elsewhere
         var samples = ResolveSampleCount(cfg.EffectiveMsaaSamples(), isHdrTarget);
         if (samples != sampleCount || isHdrTarget != ownTargetHdr) (sampleCount, ownDepthW) = (samples, 0); // remakes the fur targets
         EnsureTargets(bbDesc, isHdrTarget);
@@ -789,7 +794,7 @@ internal sealed unsafe class Renderer : IDisposable
         var eased = keyLightTime != 0 && Vector3.DistanceSquared(keyLight, lightTarget) >= 1e-12f ? Vector3.Lerp(keyLight, lightTarget, step) : lightTarget;
         (keyLight, keyLightTime) = (eased.LengthSquared() > 1e-6f ? Vector3.Normalize(eased) : lightTarget, now);
         var light = keyLight;
-        var autoUv = new Vector2(depthSize.X / bbDesc.Width, depthSize.Y / bbDesc.Height);
+        var autoUv = new Vector2(depthSize.X / width, depthSize.Y / height);
         var isWall = cfg.Style == FurStyle.WallFur && vsWall != null && psWall != null && vsUnderWall != null && psUnderWall != null;
         var wallPileScale = Math.Clamp(cfg.WallPileScale, 0.05f, 1.0f);
         var fc = new FrameConstants
@@ -799,8 +804,8 @@ internal sealed unsafe class Renderer : IDisposable
             Proj = proj,
             CameraPos = invView.Translation,
             MinPixelWidth = cfg.MinPixelWidth,
-            ViewportSize = new Vector2(bbDesc.Width, bbDesc.Height),
-            SceneJitter = new Vector2(jitter.X * bbDesc.Width * 0.5f, -jitter.Y * bbDesc.Height * 0.5f), // clip space -> pixels (y down)
+            ViewportSize = new Vector2(width, height),
+            SceneJitter = new Vector2(jitter.X * width * 0.5f, -jitter.Y * height * 0.5f), // clip space -> pixels (y down)
             FurStyle = (isWall ? 1u : 0u) | (isHdrTarget ? 2u : 0u),
             WallPileScale = wallPileScale,
             SurfaceLightWidth = SurfaceLightSide(bbDesc.Width),
@@ -843,7 +848,7 @@ internal sealed unsafe class Renderer : IDisposable
             FacingDepth = cfg.FacingDepthEnabled ? cfg.FacingDepth : 0f,
             SampleCount = sampleCount,
         };
-        LastDrawInfo = $"backbuffer {bbDesc.Width}x{bbDesc.Height} {bbDesc.Format}; reverseZ(proj) {reverse}; depthUvScale {fc.DepthUvScale}; sceneDepth {(fc.UseSceneDepth != 0 ? "on" : "off")}";
+        LastDrawInfo = $"backbuffer {bbDesc.Width}x{bbDesc.Height} {bbDesc.Format}; reverseZ(proj) {reverse}; sceneDepth {(fc.UseSceneDepth != 0 ? "on" : "off")}";
         Upload(ctx, (ID3D11Resource*)constants, &fc, sizeof(FrameConstants));
 
         using var saved = new SavedState(ctx);
@@ -883,7 +888,7 @@ internal sealed unsafe class Renderer : IDisposable
         var furRtvCount = feedback ? 3u : 2u;
         var furRtvs = stackalloc ID3D11RenderTargetView*[3] { furColorRtv, motionRtv, feedback ? idRtv : null };
         ctx->OMSetRenderTargets(furRtvCount, furRtvs, ownDepthDsv);
-        var viewport = new D3D11_VIEWPORT { Width = bbDesc.Width, Height = bbDesc.Height, MaxDepth = 1 };
+        var viewport = new D3D11_VIEWPORT { Width = width, Height = height, MaxDepth = 1 };
         ctx->RSSetViewports(1, &viewport);
         ctx->RSSetState(raster);
         var blendFactor = stackalloc float[4];
@@ -1107,7 +1112,7 @@ internal sealed unsafe class Renderer : IDisposable
             var seenUav = seenNowUav;
             ctx->CSSetUnorderedAccessViews(7, 1, &seenUav, null);
             ctx->CSSetShader(sampleCount == 1 && csSeen1x != null ? csSeen1x : csSeen, null, 0);
-            ctx->Dispatch((bbDesc.Width + 7) / 8, (bbDesc.Height + 7) / 8, 1);
+            ctx->Dispatch((width + 7) / 8, (height + 7) / 8, 1);
             ids = null;
             ctx->CSSetShaderResources(34, 1, &ids);
             ctx->CSSetShaderResources(35, 1, &ids);
@@ -1175,7 +1180,7 @@ internal sealed unsafe class Renderer : IDisposable
 #endif
 
         // Fur depth into the game's depth buffer, for depth-based post effects (ReShade). Only when it maps 1:1 to the frame.
-        if (fc.UseSceneDepth != 0 && sceneDepth != null && (uint)depthSize.X == bbDesc.Width && (uint)depthSize.Y == bbDesc.Height && EnsureSceneDepthDsv(sceneDepth))
+        if (fc.UseSceneDepth != 0 && sceneDepth != null && (uint)depthSize.X == width && (uint)depthSize.Y == height && EnsureSceneDepthDsv(sceneDepth))
         {
             ID3D11ShaderResourceView* none = null;
             ctx->PSSetShaderResources(3, 1, &none); // the scene depth can't be read while it is the target
